@@ -1,0 +1,2102 @@
+import { SoundEngine } from './audio.js';
+import { P2PTransport, normalizeRoomCode, generateRandomRoomCode } from './p2p.js';
+import { generateQrSvg } from './lib/qr.mjs';
+
+const ARENA_W = 1200;
+const ARENA_H = 800;
+const CX = ARENA_W / 2;
+const CY = ARENA_H / 2;
+
+const ITEM_META = {
+  overdrive: { label: '⚡', name: 'OVERDRIVE', color: '#ffe600' },
+  bomb: { label: '💣', name: 'PLASMA BOMB', color: '#ff5533' },
+  shield: { label: '🛡️', name: 'AURA SHIELD', color: '#55d6ff' },
+  shockwave: { label: '🌀', name: 'SHOCKWAVE', color: '#c066ff' },
+  repair: { label: '💚', name: 'REPAIR -40%', color: '#44ff88' },
+};
+
+const STAGE_GEOM = {
+  ring: {
+    baseRadius: 345,
+    bumpers: [
+      { x: CX - 190, y: CY - 155, r: 24 },
+      { x: CX + 190, y: CY - 155, r: 24 },
+      { x: CX - 190, y: CY + 155, r: 24 },
+      { x: CX + 190, y: CY + 155, r: 24 },
+    ],
+  },
+  cross: {
+    armHalfW: 165,
+    armHalfL: 355,
+    boostPads: [
+      { x: CX - 235, y: CY, r: 34, dx: 1, dy: 0 },
+      { x: CX + 235, y: CY, r: 34, dx: -1, dy: 0 },
+      { x: CX, y: CY - 235, r: 34, dx: 0, dy: 1 },
+      { x: CX, y: CY + 235, r: 34, dx: 0, dy: -1 },
+    ],
+  },
+  ice: {
+    baseRadius: 350,
+    core: { x: CX, y: CY, r: 42 },
+  },
+};
+
+// DOM references
+const appEl = document.getElementById('app');
+const canvas = document.getElementById('game-canvas');
+const ctx = canvas.getContext('2d');
+
+const hudEl = document.getElementById('hud');
+const hudPlayersEl = document.getElementById('hud-players');
+const hudTimerEl = document.getElementById('hud-timer');
+const hudPingEl = document.getElementById('hud-ping');
+const bannerEl = document.getElementById('banner');
+const killFeedEl = document.getElementById('kill-feed');
+const toastEl = document.getElementById('toast');
+
+const entryOverlay = document.getElementById('entry-overlay');
+const entryNameInput = document.getElementById('entry-name');
+const entryRoomInput = document.getElementById('entry-room');
+const btnRandomCode = document.getElementById('btn-random-code');
+const modeSwitchWrap = document.getElementById('mode-switch-wrap');
+const relaySwitchWrap = document.getElementById('relay-switch-wrap');
+const transportSelector = document.getElementById('transport-selector');
+const relaySelector = document.getElementById('relay-selector');
+const btnJoinRoom = document.getElementById('btn-join-room');
+const btnEntryLocal = document.getElementById('btn-entry-local');
+const btnEntrySolo = document.getElementById('btn-entry-solo');
+const entryStatusEl = document.getElementById('entry-status');
+
+const lobbyOverlay = document.getElementById('lobby-overlay');
+const lobbyRoomBadge = document.getElementById('lobby-room-badge');
+const btnCopyCode = document.getElementById('btn-copy-code');
+const btnLeaveRoom = document.getElementById('btn-leave-room');
+const resultOverlay = document.getElementById('result-overlay');
+const touchControlsEl = document.getElementById('touch-controls');
+
+const inputName = document.getElementById('input-name');
+const btnSaveName = document.getElementById('btn-save-name');
+const playerCountEl = document.getElementById('player-count');
+const playersListEl = document.getElementById('players-list');
+const stageListEl = document.getElementById('stage-list');
+const stockSelectorEl = document.getElementById('stock-selector');
+const btnItemsToggle = document.getElementById('btn-items-toggle');
+const btnAddBot = document.getElementById('btn-add-bot');
+const btnRemBot = document.getElementById('btn-rem-bot');
+const btnStart = document.getElementById('btn-start');
+const btnSoloBot = document.getElementById('btn-solo-bot');
+const btnReady = document.getElementById('btn-ready');
+const waitingMsg = document.getElementById('waiting-msg');
+const hostHint = document.getElementById('host-hint');
+
+const qrImg = document.getElementById('qr-img');
+const lanSelect = document.getElementById('lan-select');
+const btnCopyUrl = document.getElementById('btn-copy-url');
+const btnRefreshNet = document.getElementById('btn-refresh-net');
+const netBadgeEl = document.getElementById('net-badge');
+const wifiDescEl = document.getElementById('wifi-desc');
+
+const resultTitleEl = document.getElementById('result-title');
+const resultWinnerEl = document.getElementById('result-winner');
+const resultTableEl = document.getElementById('result-table');
+const btnRematch = document.getElementById('btn-rematch');
+const btnBackLobby = document.getElementById('btn-back-lobby');
+const resultWait = document.getElementById('result-wait');
+
+const btnSound = document.getElementById('btn-sound');
+const btnLobbySound = document.getElementById('btn-lobby-sound');
+const btnTouchToggle = document.getElementById('btn-touch-toggle');
+const btnFullscreen = document.getElementById('btn-fullscreen');
+const btnLobbyFs = document.getElementById('btn-lobby-fs');
+const btnHudLobby = document.getElementById('btn-hud-lobby');
+const rotateOverlay = document.getElementById('rotate-overlay');
+const btnRotateFs = document.getElementById('btn-rotate-fs');
+const btnRotateDismiss = document.getElementById('btn-rotate-dismiss');
+
+const stickZone = document.getElementById('stick-zone');
+const stickBase = document.getElementById('stick-base');
+const stickKnob = document.getElementById('stick-knob');
+const btnAtk = document.getElementById('btn-atk');
+const btnDash = document.getElementById('btn-dash');
+const btnParry = document.getElementById('btn-parry');
+const chargeCircle = btnAtk.querySelector('.charge-ring circle');
+
+const sound = new SoundEngine();
+
+// App State
+let ws = null;
+let p2p = null;
+let activeMode = null; // 'p2p' | 'solo' | 'ws'
+let preferredMode = 'p2p';
+let preferredRelay = 'nostr';
+let localServerInfo = null;
+let currentRoomCode = '';
+let wsReconnectTimer = null;
+
+let myId = null;
+let myReady = false;
+let lobbyState = null;
+let gameState = null;
+let currentPhase = 'entry';
+let touchVisible = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+let isMobileTouch = touchVisible && (Math.min(window.screen?.width || 9999, window.screen?.height || 9999) <= 900 || window.matchMedia?.('(pointer: coarse)').matches);
+let rotatePromptDismissed = false;
+let toastTimer = null;
+let bannerTimer = null;
+let pingMs = null;
+
+// Viewport mapping (updated on resize)
+const view = { width: 1, height: 1, scale: 1, offsetX: 0, offsetY: 0 };
+
+// Input state
+const keys = new Set();
+const touchInput = { mx: 0, my: 0, atk: false, dash: false, guard: false };
+const mouseInput = { active: false, atk: false, dash: false, aimAngle: null };
+let lastInputSent = '';
+
+// Visual / Interpolation state
+const smoothPlayers = new Map(); // id -> { x, y, a, trail: [] }
+const particles = [];
+const slashes = [];
+const shockwaves = [];
+const floatTexts = [];
+const bumperFlash = new Map();
+let screenShake = 0;
+let flashAlpha = 0;
+let flashColor = '#ffffff';
+
+function vibrate(pattern) {
+  if (navigator.vibrate) {
+    try { navigator.vibrate(pattern); } catch {}
+  }
+}
+
+function showToast(text) {
+  toastEl.textContent = text;
+  toastEl.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2600);
+}
+
+function showBanner(text, { duration = 900, sudden = false } = {}) {
+  bannerEl.textContent = text;
+  bannerEl.className = sudden ? 'sudden' : '';
+  bannerEl.classList.remove('hidden');
+  // Re-trigger pop animation
+  void bannerEl.offsetWidth;
+  clearTimeout(bannerTimer);
+  if (duration > 0) {
+    bannerTimer = setTimeout(() => bannerEl.classList.add('hidden'), duration);
+  }
+}
+
+function pushKillFeed(html, color) {
+  const el = document.createElement('div');
+  el.className = 'kill-item';
+  el.style.borderRightColor = color || '#ff2e97';
+  el.innerHTML = html;
+  killFeedEl.appendChild(el);
+  while (killFeedEl.children.length > 4) killFeedEl.firstChild.remove();
+  setTimeout(() => el.remove(), 4200);
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+// ================= NETWORK / TRANSPORT (P2P + WEBSOCKET HYBRID) =================
+function buildInviteUrl(baseUrl, roomCode, relay) {
+  const url = new URL(baseUrl || getPageBaseUrl());
+  url.search = '';
+  url.hash = '';
+  if (roomCode) {
+    url.searchParams.set('room', roomCode);
+  }
+  if (activeMode === 'p2p' && relay && relay !== 'nostr') {
+    url.searchParams.set('relay', relay);
+  }
+  return url.toString();
+}
+
+function getPageBaseUrl() {
+  const url = new URL(location.href);
+  url.search = '';
+  url.hash = '';
+  return url.toString();
+}
+
+function syncUrlRoomParam(roomCode) {
+  try {
+    const url = new URL(location.href);
+    if (roomCode) {
+      url.searchParams.set('room', roomCode);
+    } else {
+      url.searchParams.delete('room');
+    }
+    if (activeMode === 'p2p' && preferredRelay !== 'nostr') {
+      url.searchParams.set('relay', preferredRelay);
+    } else {
+      url.searchParams.delete('relay');
+    }
+    history.replaceState(null, '', url.toString());
+  } catch {
+    // ignore history API restriction
+  }
+}
+
+function setEntryStatus(text, isError = false) {
+  if (!text) {
+    entryStatusEl.classList.add('hidden');
+    entryStatusEl.textContent = '';
+    return;
+  }
+  entryStatusEl.textContent = text;
+  entryStatusEl.style.color = isError ? '#ff7799' : '#00f0ff';
+  entryStatusEl.style.borderColor = isError ? 'rgba(255,80,120,0.5)' : 'rgba(0,240,255,0.35)';
+  entryStatusEl.classList.remove('hidden');
+}
+
+function handleIncomingMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'pong') {
+    if (msg.isHostSelf) {
+      hudPingEl.textContent = 'HOST';
+      hudPingEl.style.color = '#a8ff00';
+      return;
+    }
+    pingMs = Math.max(1, Math.round(performance.now() - msg.t));
+    hudPingEl.textContent = `${pingMs} ms`;
+    hudPingEl.style.color = pingMs < 55 ? '#00f0ff' : pingMs < 130 ? '#ffe755' : '#ff5577';
+    return;
+  }
+
+  if (msg.type === 'welcome') {
+    myId = msg.playerId;
+    const savedName = localStorage.getItem('nk_name');
+    if (savedName) {
+      inputName.value = savedName;
+      if (msg.name !== savedName) {
+        send({ type: 'setName', name: savedName });
+      }
+    } else {
+      inputName.value = msg.name;
+    }
+    setEntryStatus('');
+    return;
+  }
+
+  if (msg.type === 'spectator') {
+    showToast(msg.reason);
+    setEntryStatus('');
+    return;
+  }
+
+  if (msg.type === 'toast') {
+    showToast(msg.text);
+    return;
+  }
+
+  if (msg.type === 'lobby') {
+    lobbyState = msg;
+    if (msg.phase === 'lobby') {
+      switchPhase('lobby');
+    }
+    renderLobby();
+    return;
+  }
+
+  if (msg.type === 'state') {
+    gameState = msg;
+    if (msg.phase !== currentPhase) {
+      switchPhase(msg.phase);
+    }
+    if (msg.events && msg.events.length > 0) {
+      for (const e of msg.events) handleGameEvent(e);
+    }
+    updateHud();
+    if (msg.phase === 'result') {
+      renderResult();
+    }
+  }
+}
+
+function disconnectAll() {
+  clearTimeout(wsReconnectTimer);
+  wsReconnectTimer = null;
+  if (ws) {
+    const oldWs = ws;
+    ws = null;
+    try { oldWs.close(); } catch {}
+  }
+  if (p2p) {
+    p2p.leave();
+    p2p = null;
+  }
+  myId = null;
+  myReady = false;
+  lobbyState = null;
+  gameState = null;
+  smoothPlayers.clear();
+  lastInputSent = '';
+}
+
+function leaveRoomToEntry() {
+  disconnectAll();
+  activeMode = null;
+  currentRoomCode = '';
+  syncUrlRoomParam('');
+  setEntryStatus('');
+  switchPhase('entry');
+}
+
+function connectWS(roomCode = '') {
+  disconnectAll();
+  activeMode = 'ws';
+  currentRoomCode = roomCode;
+  syncUrlRoomParam(roomCode);
+
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const query = roomCode ? `?room=${encodeURIComponent(roomCode)}` : '';
+  const socket = new WebSocket(`${proto}//${location.host}${query}`);
+  ws = socket;
+
+  setEntryStatus(roomCode ? `ローカルサーバー「${roomCode}」に接続中...` : 'ローカルサーバーに接続中...');
+
+  socket.addEventListener('open', () => {
+    if (ws !== socket) return;
+    const savedName = localStorage.getItem('nk_name') || entryNameInput.value.trim();
+    if (savedName) {
+      localStorage.setItem('nk_name', savedName);
+      inputName.value = savedName;
+      send({ type: 'setName', name: savedName });
+    }
+    updateRoomHeaderAndInvite();
+  });
+
+  socket.addEventListener('message', (ev) => {
+    if (ws !== socket) return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    handleIncomingMessage(msg);
+  });
+
+  socket.addEventListener('close', () => {
+    if (ws !== socket) return;
+    ws = null;
+    showToast('サーバー接続が切れました。再接続中...');
+    wsReconnectTimer = setTimeout(() => {
+      if (activeMode === 'ws') connectWS(currentRoomCode);
+    }, 1500);
+  });
+}
+
+async function connectP2P({ roomCode = '', soloOffline = false } = {}) {
+  disconnectAll();
+  activeMode = soloOffline ? 'solo' : 'p2p';
+
+  const savedName = entryNameInput.value.trim() || localStorage.getItem('nk_name') || '';
+  if (savedName) {
+    localStorage.setItem('nk_name', savedName);
+    inputName.value = savedName;
+  }
+
+  if (soloOffline) {
+    currentRoomCode = '';
+    syncUrlRoomParam('');
+  } else {
+    const norm = normalizeRoomCode(roomCode);
+    if (!norm.valid) {
+      setEntryStatus('合言葉を1〜32文字で入力してください', true);
+      activeMode = null;
+      return;
+    }
+    currentRoomCode = norm.display;
+    syncUrlRoomParam(currentRoomCode);
+  }
+
+  btnJoinRoom.disabled = true;
+  p2p = new P2PTransport({
+    onMessage: (msg) => handleIncomingMessage(msg),
+    onStatus: (st) => {
+      if (st.state === 'connecting' && st.text) {
+        setEntryStatus(st.text);
+      } else if (st.state === 'connected') {
+        setEntryStatus('');
+        updateRoomHeaderAndInvite(st);
+      }
+    },
+  });
+
+  try {
+    await p2p.connect({
+      roomCode: currentRoomCode,
+      playerName: savedName,
+      soloOffline,
+      strategy: preferredRelay,
+    });
+    updateRoomHeaderAndInvite();
+  } catch (err) {
+    setEntryStatus(`接続エラー: ${err?.message || 'P2P接続に失敗しました'}`, true);
+    disconnectAll();
+    activeMode = null;
+  } finally {
+    btnJoinRoom.disabled = false;
+  }
+}
+
+function send(obj) {
+  if (activeMode === 'ws') {
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify(obj));
+    }
+  } else if (p2p) {
+    p2p.send(obj);
+  }
+}
+
+// Ping loop
+setInterval(() => {
+  if (activeMode === 'ws' && ws && ws.readyState === 1) {
+    send({ type: 'ping', t: performance.now() });
+  } else if (activeMode === 'p2p' && p2p) {
+    send({ type: 'ping', t: performance.now() });
+  } else if (activeMode === 'solo') {
+    hudPingEl.textContent = 'SOLO';
+    hudPingEl.style.color = '#ffae00';
+  }
+}, 2000);
+
+// Detect if local Node server (/api/info) is available
+async function detectLocalServer(timeoutMs = 700) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch('/api/info', {
+      signal: controller.signal,
+      headers: { 'ngrok-skip-browser-warning': 'true' },
+    });
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) return null;
+    const data = await res.json();
+    if (!data || !Array.isArray(data.urls)) return null;
+    return data;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function updateRoomHeaderAndInvite(p2pStatus = null) {
+  if (activeMode === 'solo') {
+    lobbyRoomBadge.textContent = '🤖 CPU練習モード（オフライン）';
+    btnCopyCode.classList.add('hidden');
+  } else if (activeMode === 'p2p') {
+    const roleLabel = p2p?.isHost ? 'HOST' : 'GUEST';
+    lobbyRoomBadge.textContent = `🔑 合言葉: ${currentRoomCode} (${roleLabel})`;
+    btnCopyCode.classList.remove('hidden');
+  } else if (activeMode === 'ws') {
+    lobbyRoomBadge.textContent = currentRoomCode
+      ? `🔑 合言葉: ${currentRoomCode} (ローカル)`
+      : '📶 ローカル共通ロビー';
+    btnCopyCode.classList.toggle('hidden', !currentRoomCode);
+  }
+
+  // Update Invite Box
+  lanSelect.innerHTML = '';
+  netBadgeEl.className = 'net-badge';
+
+  if (activeMode === 'solo') {
+    netBadgeEl.textContent = '🤖 オフライン';
+    netBadgeEl.classList.add('solo');
+    wifiDescEl.textContent = 'オフラインでCPU対戦できます。友達と遊ぶには「退室 / 変更」から合言葉ルームを作ってください。';
+    const opt = document.createElement('option');
+    opt.value = getPageBaseUrl();
+    opt.textContent = getPageBaseUrl();
+    lanSelect.appendChild(opt);
+    btnRefreshNet.classList.add('hidden');
+    updateQr(opt.value);
+    return;
+  }
+
+  if (activeMode === 'p2p') {
+    const strat = (p2pStatus?.strategy || p2p?.strategy || preferredRelay).toUpperCase();
+    netBadgeEl.textContent = `🌐 P2P (${strat})`;
+    netBadgeEl.classList.add('p2p');
+    wifiDescEl.textContent = `QRコード／招待URLを開くか、同じ合言葉「${currentRoomCode}」を入力すると自動マッチングします`;
+    const inviteUrl = buildInviteUrl(getPageBaseUrl(), currentRoomCode, p2p?.strategy || preferredRelay);
+    const opt = document.createElement('option');
+    opt.value = inviteUrl;
+    opt.textContent = `🌐 ${inviteUrl}`;
+    lanSelect.appendChild(opt);
+    btnRefreshNet.classList.add('hidden');
+    updateQr(inviteUrl);
+    return;
+  }
+
+  // WebSocket local server mode
+  btnRefreshNet.classList.remove('hidden');
+  const info = localServerInfo;
+  const list = info?.urls && info.urls.length > 0
+    ? info.urls
+    : [{ name: 'Local', url: location.origin, kind: 'lan' }];
+
+  for (const item of list) {
+    const targetUrl = currentRoomCode
+      ? buildInviteUrl(item.url, currentRoomCode, null)
+      : item.url;
+    const opt = document.createElement('option');
+    opt.value = targetUrl;
+    const prefix = item.kind === 'ngrok' ? '🌐 ' : '📶 ';
+    opt.textContent = `${prefix}${targetUrl} (${item.name})`;
+    lanSelect.appendChild(opt);
+  }
+
+  if (info?.ngrokActive) {
+    netBadgeEl.textContent = '🌐 ngrok 公開中';
+    netBadgeEl.classList.add('ngrok');
+    wifiDescEl.textContent = 'ngrok経由で外部やスマホからQRコード／URLで参加できます';
+  } else {
+    netBadgeEl.textContent = '📶 Wi-Fi';
+    wifiDescEl.textContent = '同じWi-FiにつないでQRコードを読み取るかURLを開いてください';
+  }
+  updateQr(lanSelect.value);
+}
+
+async function loadNetworkInfo(showFeedback = false) {
+  const info = await detectLocalServer(1200);
+  if (info) {
+    localServerInfo = info;
+  }
+  updateRoomHeaderAndInvite();
+  if (showFeedback) {
+    showToast(info?.ngrokActive ? 'ngrok URLを検出しました！' : 'ネットワーク情報を更新しました');
+  }
+}
+
+function updateQr(url) {
+  try {
+    const svg = generateQrSvg(url);
+    qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  } catch {
+    // Fallback to server SVG endpoint if available
+    if (localServerInfo) {
+      qrImg.src = `/api/qr.svg?text=${encodeURIComponent(url)}`;
+    }
+  }
+}
+
+lanSelect.addEventListener('change', () => updateQr(lanSelect.value));
+btnRefreshNet.addEventListener('click', () => loadNetworkInfo(true));
+btnCopyUrl.addEventListener('click', async () => {
+  const url = lanSelect.value;
+  try {
+    await navigator.clipboard.writeText(url);
+    showToast(`招待URLをコピーしました！`);
+  } catch {
+    showToast(url);
+  }
+});
+
+btnCopyCode.addEventListener('click', async () => {
+  if (!currentRoomCode) return;
+  try {
+    await navigator.clipboard.writeText(currentRoomCode);
+    showToast(`合言葉「${currentRoomCode}」をコピーしました！`);
+  } catch {
+    showToast(`合言葉: ${currentRoomCode}`);
+  }
+});
+
+btnLeaveRoom.addEventListener('click', () => {
+  sound.unlock();
+  leaveRoomToEntry();
+});
+
+// ================= PHASE & UI MANAGEMENT =================
+function isHost() {
+  const hostId = (gameState && gameState.hostId) || (lobbyState && lobbyState.hostId);
+  return Boolean(myId && hostId === myId);
+}
+
+function switchPhase(phase) {
+  currentPhase = phase;
+  if (phase === 'entry') {
+    entryOverlay.classList.remove('hidden');
+    lobbyOverlay.classList.add('hidden');
+    resultOverlay.classList.add('hidden');
+    hudEl.classList.add('hidden');
+    touchControlsEl.classList.add('hidden');
+    appEl.classList.remove('touch-active');
+    bannerEl.classList.add('hidden');
+    killFeedEl.innerHTML = '';
+  } else if (phase === 'lobby') {
+    entryOverlay.classList.add('hidden');
+    lobbyOverlay.classList.remove('hidden');
+    resultOverlay.classList.add('hidden');
+    hudEl.classList.add('hidden');
+    touchControlsEl.classList.add('hidden');
+    appEl.classList.remove('touch-active');
+    bannerEl.classList.add('hidden');
+    killFeedEl.innerHTML = '';
+  } else if (phase === 'countdown' || phase === 'playing') {
+    entryOverlay.classList.add('hidden');
+    lobbyOverlay.classList.add('hidden');
+    resultOverlay.classList.add('hidden');
+    hudEl.classList.remove('hidden');
+    applyTouchVisibility();
+    resizeCanvas();
+  } else if (phase === 'result') {
+    entryOverlay.classList.add('hidden');
+    lobbyOverlay.classList.add('hidden');
+    resultOverlay.classList.remove('hidden');
+    hudEl.classList.remove('hidden');
+    touchControlsEl.classList.add('hidden');
+    appEl.classList.remove('touch-active');
+    resizeCanvas();
+  }
+  updateRotateOverlay();
+  updateHostVisibility();
+}
+
+function applyTouchVisibility() {
+  const show = touchVisible && (currentPhase === 'countdown' || currentPhase === 'playing');
+  touchControlsEl.classList.toggle('hidden', !show);
+  appEl.classList.toggle('touch-active', show);
+  resizeCanvas();
+}
+
+function updateHostVisibility() {
+  const host = isHost();
+  document.querySelectorAll('.host-only').forEach((el) => {
+    el.classList.toggle('hidden', !host);
+  });
+  document.querySelectorAll('.guest-only').forEach((el) => {
+    el.classList.toggle('hidden', host);
+  });
+  if (lobbyState) {
+    const canSolo = host && lobbyState.players.length < 2;
+    btnSoloBot.classList.toggle('hidden', !canSolo);
+    waitingMsg.classList.toggle('hidden', host);
+    hostHint.textContent = host ? 'クリックして変更' : 'ホストが設定中';
+  }
+}
+
+function renderLobby() {
+  if (!lobbyState) return;
+  const host = isHost();
+  updateHostVisibility();
+
+  const players = lobbyState.players || [];
+  const maxPlayers = lobbyState.maxPlayers || 10;
+  playerCountEl.textContent = `(${players.length}/${maxPlayers})`;
+  playersListEl.innerHTML = '';
+  playersListEl.classList.toggle('many', players.length > 4);
+
+  const sortedPlayers = [...players].sort((a, b) => a.slot - b.slot);
+  for (const p of sortedPlayers) {
+    const div = document.createElement('div');
+    div.className = 'player-slot';
+    div.style.borderColor = p.color.primary;
+    const badges = [];
+    if (p.id === myId) badges.push('<span class="badge you">YOU</span>');
+    if (p.isHost) badges.push('<span class="badge host">HOST</span>');
+    if (p.isBot) badges.push('<span class="badge bot">CPU</span>');
+    if (p.ready && !p.isHost) badges.push('<span class="badge ready">READY</span>');
+
+    div.innerHTML = `
+      <div class="player-dot" style="background:${p.color.primary};box-shadow:0 0 10px ${p.color.primary}"></div>
+      <div class="player-info">
+        <div class="player-name">${escapeHtml(p.name)}</div>
+        <div class="player-badges">${badges.join('')}</div>
+      </div>
+    `;
+    playersListEl.appendChild(div);
+  }
+
+  const remaining = maxPlayers - sortedPlayers.length;
+  if (remaining > 0) {
+    const emptySlotsToShow = Math.min(remaining, Math.max(1, 4 - sortedPlayers.length));
+    for (let i = 0; i < emptySlotsToShow; i++) {
+      const div = document.createElement('div');
+      div.className = 'player-slot empty';
+      const isLast = i === emptySlotsToShow - 1 && remaining > emptySlotsToShow;
+      div.textContent = isLast
+        ? `参加待ち（あと${remaining}人参加OK）`
+        : `SLOT ${sortedPlayers.length + i + 1} - 参加待ち`;
+      playersListEl.appendChild(div);
+    }
+  }
+
+  // Stages
+  stageListEl.innerHTML = '';
+  for (const st of lobbyState.stages || []) {
+    const btn = document.createElement('button');
+    btn.className = 'stage-card' + (lobbyState.stageId === st.id ? ' active' : '');
+    btn.disabled = !host;
+    btn.innerHTML = `<div class="stage-title">${escapeHtml(st.name)}</div><div class="stage-sub">${escapeHtml(st.subtitle)}</div>`;
+    btn.addEventListener('click', () => {
+      if (host) send({ type: 'config', stageId: st.id });
+    });
+    stageListEl.appendChild(btn);
+  }
+
+  // Stocks & Items
+  stockSelectorEl.querySelectorAll('.seg-btn').forEach((b) => {
+    const val = Number(b.dataset.stock);
+    b.classList.toggle('active', val === lobbyState.stocks);
+    b.disabled = !host;
+  });
+  btnItemsToggle.textContent = lobbyState.itemsEnabled ? 'ON' : 'OFF';
+  btnItemsToggle.classList.toggle('active', lobbyState.itemsEnabled);
+  btnItemsToggle.disabled = !host;
+
+  // Ready button text for guest
+  const me = players.find((x) => x.id === myId);
+  if (me) {
+    myReady = me.ready;
+    btnReady.textContent = myReady ? '準備完了 ✓ (キャンセル)' : '準備OK';
+  }
+}
+
+function renderResult() {
+  if (!gameState) return;
+  updateHostVisibility();
+  const byId = new Map(gameState.players.map((p) => [p.id, p]));
+  const winners = (gameState.winnerIds || []).map((id) => byId.get(id)).filter(Boolean);
+
+  if (winners.length === 1) {
+    const w = winners[0];
+    resultTitleEl.textContent = w.id === myId ? 'YOU WIN!' : 'WINNER!';
+    resultWinnerEl.textContent = w.name;
+    resultWinnerEl.style.color = w.color.primary;
+  } else {
+    resultTitleEl.textContent = 'DRAW GAME!';
+    resultWinnerEl.textContent = '引き分け';
+    resultWinnerEl.style.color = '#ffffff';
+  }
+
+  resultTableEl.innerHTML = '';
+  const orderedIds = gameState.placements && gameState.placements.length > 0
+    ? gameState.placements
+    : gameState.players.map((p) => p.id);
+
+  orderedIds.forEach((id, idx) => {
+    const p = byId.get(id);
+    if (!p) return;
+    const row = document.createElement('div');
+    row.className = 'result-row' + (idx === 0 ? ' first' : '');
+    const medals = ['🥇', '🥈', '🥉'];
+    const rankLabel = medals[idx] || `${idx + 1}th`;
+    row.innerHTML = `
+      <div style="display:flex;align-items:center;gap:8px;">
+        <strong>${rankLabel}</strong>
+        <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${p.color.primary}"></span>
+        <strong>${escapeHtml(p.name)}</strong>
+      </div>
+      <div style="font-size:12px;color:#b8c8e8;">KO: <strong>${p.kos}</strong> / 与ダメ: <strong>${p.dmgDealt}%</strong></div>
+    `;
+    resultTableEl.appendChild(row);
+  });
+}
+
+function damageColor(dmg) {
+  if (dmg < 40) return '#eef6ff';
+  if (dmg < 80) return '#ffe755';
+  if (dmg < 120) return '#ff8b2b';
+  return '#ff3366';
+}
+
+function updateHud() {
+  if (!gameState) return;
+  const secs = Math.floor(gameState.matchTime || 0);
+  const mm = String(Math.floor(secs / 60)).padStart(2, '0');
+  const ss = String(secs % 60).padStart(2, '0');
+  hudTimerEl.textContent = gameState.suddenDeath ? `🔥 ${mm}:${ss}` : `${mm}:${ss}`;
+
+  const maxStocks = (lobbyState && lobbyState.stocks) || 3;
+  hudPlayersEl.classList.toggle('compact', gameState.players.length > 4);
+  hudPlayersEl.innerHTML = gameState.players.map((p) => {
+    const pips = [];
+    for (let i = 0; i < Math.max(maxStocks, p.stocks); i++) {
+      pips.push(`<span class="stock-pip ${i < p.stocks ? '' : 'lost'}" style="background:${p.color.primary};color:${p.color.primary}"></span>`);
+    }
+    const buffs = (p.overdrive ? '⚡' : '') + (p.shield ? '🛡️' : '') + (p.bomb ? '💣' : '');
+    const deadClass = p.stocks <= 0 ? ' dead' : '';
+    const meClass = p.id === myId ? ' me' : '';
+    return `
+      <div class="hud-card${meClass}${deadClass}" style="border-color:${p.color.primary}88">
+        <div class="hud-card-top">
+          <span class="hud-name" style="color:${p.color.primary}">${escapeHtml(p.name)}</span>
+          <span class="hud-buffs">${buffs}</span>
+        </div>
+        <div class="hud-card-mid">
+          <span class="hud-dmg" style="color:${damageColor(p.dmg)}">${p.dmg}%</span>
+          <div class="hud-stocks">${pips.join('')}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  // Update mobile touch button visual indicators
+  const me = gameState.players.find((p) => p.id === myId);
+  if (me) {
+    const pct = Math.min(1, me.charge / 1.05);
+    chargeCircle.style.strokeDashoffset = String(283 * (1 - pct));
+    btnDash.classList.toggle('cooldown', me.dashCd > 0.05);
+  }
+}
+
+// ================= ENTRY / MATCHMAKING EVENTS =================
+function updateEntryModeUI() {
+  transportSelector.querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === preferredMode);
+  });
+  relaySelector.querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.relay === preferredRelay);
+  });
+  relaySwitchWrap.classList.toggle('hidden', preferredMode !== 'p2p');
+}
+
+transportSelector.querySelectorAll('.seg-btn').forEach((b) => {
+  b.addEventListener('click', () => {
+    preferredMode = b.dataset.mode;
+    updateEntryModeUI();
+  });
+});
+
+relaySelector.querySelectorAll('.seg-btn').forEach((b) => {
+  b.addEventListener('click', () => {
+    preferredRelay = b.dataset.relay;
+    updateEntryModeUI();
+  });
+});
+
+btnRandomCode.addEventListener('click', () => {
+  entryRoomInput.value = generateRandomRoomCode(4);
+  entryRoomInput.focus();
+  entryRoomInput.select();
+});
+
+btnJoinRoom.addEventListener('click', () => {
+  sound.unlock();
+  requestMobileLandscapeFullscreen();
+  const nameVal = entryNameInput.value.trim();
+  if (nameVal) {
+    localStorage.setItem('nk_name', nameVal);
+    inputName.value = nameVal;
+  }
+  const code = entryRoomInput.value.trim();
+  if (!code) {
+    setEntryStatus('合言葉を入力するか「🎲 ランダム生成」を押してください', true);
+    entryRoomInput.focus();
+    return;
+  }
+  if (preferredMode === 'ws' && localServerInfo) {
+    connectWS(code);
+  } else {
+    connectP2P({ roomCode: code, soloOffline: false });
+  }
+});
+
+entryRoomInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') btnJoinRoom.click();
+});
+entryNameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') entryRoomInput.focus();
+});
+
+btnEntryLocal.addEventListener('click', () => {
+  sound.unlock();
+  requestMobileLandscapeFullscreen();
+  const nameVal = entryNameInput.value.trim();
+  if (nameVal) {
+    localStorage.setItem('nk_name', nameVal);
+    inputName.value = nameVal;
+  }
+  connectWS('');
+});
+
+btnEntrySolo.addEventListener('click', async () => {
+  sound.unlock();
+  requestMobileLandscapeFullscreen();
+  await connectP2P({ soloOffline: true });
+  setTimeout(() => {
+    if (activeMode === 'solo') {
+      send({ type: 'addBot' });
+      setTimeout(() => send({ type: 'start' }), 120);
+    }
+  }, 80);
+});
+
+// ================= LOBBY EVENTS =================
+btnSaveName.addEventListener('click', () => {
+  sound.unlock();
+  const v = inputName.value.trim();
+  if (!v) return;
+  localStorage.setItem('nk_name', v);
+  send({ type: 'setName', name: v });
+  showToast('プレイヤー名を変更しました');
+});
+inputName.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') btnSaveName.click();
+});
+
+btnAddBot.addEventListener('click', () => { sound.unlock(); send({ type: 'addBot' }); });
+btnRemBot.addEventListener('click', () => { sound.unlock(); send({ type: 'removeBot' }); });
+
+stockSelectorEl.querySelectorAll('.seg-btn').forEach((b) => {
+  b.addEventListener('click', () => {
+    if (!isHost()) return;
+    send({ type: 'config', stocks: Number(b.dataset.stock) });
+  });
+});
+
+btnItemsToggle.addEventListener('click', () => {
+  if (!isHost() || !lobbyState) return;
+  send({ type: 'config', itemsEnabled: !lobbyState.itemsEnabled });
+});
+
+btnStart.addEventListener('click', () => { sound.unlock(); requestMobileLandscapeFullscreen(); send({ type: 'start' }); });
+btnSoloBot.addEventListener('click', () => {
+  sound.unlock();
+  requestMobileLandscapeFullscreen();
+  send({ type: 'addBot' });
+  setTimeout(() => send({ type: 'start' }), 120);
+});
+btnReady.addEventListener('click', () => {
+  sound.unlock();
+  requestMobileLandscapeFullscreen();
+  send({ type: 'ready', ready: !myReady });
+});
+
+btnRematch.addEventListener('click', () => { sound.unlock(); requestMobileLandscapeFullscreen(); send({ type: 'rematch' }); });
+btnBackLobby.addEventListener('click', () => { sound.unlock(); send({ type: 'toLobby' }); });
+btnHudLobby.addEventListener('click', () => { sound.unlock(); send({ type: 'toLobby' }); });
+
+function syncSoundIcons() {
+  const icon = sound.muted ? '🔇' : '🔊';
+  btnSound.textContent = icon;
+  btnLobbySound.textContent = icon;
+}
+btnSound.addEventListener('click', () => { sound.toggleMute(); syncSoundIcons(); });
+btnLobbySound.addEventListener('click', () => { sound.toggleMute(); syncSoundIcons(); });
+
+btnTouchToggle.addEventListener('click', () => {
+  touchVisible = !touchVisible;
+  applyTouchVisibility();
+});
+
+function isPortraitScreen() {
+  return window.innerHeight > window.innerWidth;
+}
+
+function updateRotateOverlay() {
+  if (!rotateOverlay) return;
+  const shouldShow =
+    isMobileTouch &&
+    !rotatePromptDismissed &&
+    isPortraitScreen() &&
+    (currentPhase === 'countdown' || currentPhase === 'playing');
+  rotateOverlay.classList.toggle('hidden', !shouldShow);
+}
+
+async function lockLandscapeOrientation() {
+  try {
+    if (screen.orientation && typeof screen.orientation.lock === 'function') {
+      await screen.orientation.lock('landscape');
+      return true;
+    }
+  } catch {
+    // Some browsers (e.g. iOS Safari) do not allow programmatic orientation lock
+  }
+  return false;
+}
+
+async function enterFullscreenAndLandscape() {
+  const el = document.documentElement;
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (!fsEl) {
+    try {
+      if (el.requestFullscreen) {
+        await el.requestFullscreen({ navigationUI: 'hide' });
+      } else if (el.webkitRequestFullscreen) {
+        el.webkitRequestFullscreen();
+      }
+    } catch {
+      // ignore if browser denies fullscreen (e.g. iOS Safari)
+    }
+  }
+  await lockLandscapeOrientation();
+  setTimeout(() => {
+    resizeCanvas();
+    updateRotateOverlay();
+  }, 120);
+}
+
+function requestMobileLandscapeFullscreen() {
+  if (!isMobileTouch) return;
+  enterFullscreenAndLandscape();
+}
+
+async function toggleFullscreen() {
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (!fsEl) {
+    await enterFullscreenAndLandscape();
+  } else {
+    try {
+      screen.orientation?.unlock?.();
+    } catch {}
+    try {
+      if (document.exitFullscreen) {
+        await document.exitFullscreen();
+      } else if (document.webkitExitFullscreen) {
+        document.webkitExitFullscreen();
+      }
+    } catch {}
+  }
+}
+btnFullscreen.addEventListener('click', toggleFullscreen);
+btnLobbyFs.addEventListener('click', toggleFullscreen);
+
+btnRotateFs.addEventListener('click', async () => {
+  sound.unlock();
+  await enterFullscreenAndLandscape();
+  if (isPortraitScreen()) {
+    showToast('端末を横向きに回転させてください 📱↻');
+  }
+});
+
+btnRotateDismiss.addEventListener('click', () => {
+  rotatePromptDismissed = true;
+  updateRotateOverlay();
+  resizeCanvas();
+});
+
+document.addEventListener('fullscreenchange', () => {
+  if (isMobileTouch && (document.fullscreenElement || document.webkitFullscreenElement)) {
+    lockLandscapeOrientation();
+  }
+  setTimeout(() => {
+    resizeCanvas();
+    updateRotateOverlay();
+  }, 100);
+});
+
+// ================= KEYBOARD & MOUSE CONTROLS =================
+window.addEventListener('keydown', (e) => {
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  sound.unlock();
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+    e.preventDefault();
+  }
+  keys.add(e.code);
+});
+
+window.addEventListener('keyup', (e) => {
+  keys.delete(e.code);
+});
+
+window.addEventListener('blur', () => {
+  keys.clear();
+  mouseInput.atk = false;
+  mouseInput.dash = false;
+});
+
+function updateMouseAim(clientX, clientY) {
+  if (!gameState || !myId) return;
+  const me = smoothPlayers.get(myId);
+  if (!me) return;
+  const rect = canvas.getBoundingClientRect();
+  const arenaX = (clientX - rect.left - view.offsetX) / view.scale;
+  const arenaY = (clientY - rect.top - view.offsetY) / view.scale;
+  mouseInput.aimAngle = Math.atan2(arenaY - me.y, arenaX - me.x);
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'mouse') return;
+  sound.unlock();
+  if (currentPhase !== 'playing' && currentPhase !== 'countdown') return;
+  mouseInput.active = true;
+  updateMouseAim(e.clientX, e.clientY);
+  if (e.button === 0) mouseInput.atk = true;
+  if (e.button === 2) mouseInput.dash = true;
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'mouse' || !mouseInput.active) return;
+  updateMouseAim(e.clientX, e.clientY);
+});
+
+window.addEventListener('pointerup', (e) => {
+  if (e.pointerType !== 'mouse') return;
+  if (e.button === 0) mouseInput.atk = false;
+  if (e.button === 2) mouseInput.dash = false;
+});
+
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ================= MULTI-TOUCH CONTROLS =================
+let stickPointerId = null;
+let stickOrigin = { x: 0, y: 0 };
+const STICK_MAX_R = 48;
+
+function resetStick() {
+  stickPointerId = null;
+  touchInput.mx = 0;
+  touchInput.my = 0;
+  stickBase.classList.remove('active');
+  stickBase.style.left = '50%';
+  stickBase.style.top = '50%';
+  stickKnob.style.transform = 'translate(0px, 0px)';
+}
+
+stickZone.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  sound.unlock();
+  if (stickPointerId !== null) return;
+  stickPointerId = e.pointerId;
+  stickZone.setPointerCapture(e.pointerId);
+
+  const rect = stickZone.getBoundingClientRect();
+  const localX = Math.max(54, Math.min(rect.width - 54, e.clientX - rect.left));
+  const localY = Math.max(54, Math.min(rect.height - 54, e.clientY - rect.top));
+  stickOrigin = { x: rect.left + localX, y: rect.top + localY };
+
+  stickBase.style.left = `${localX}px`;
+  stickBase.style.top = `${localY}px`;
+  stickBase.classList.add('active');
+  updateStick(e.clientX, e.clientY);
+});
+
+stickZone.addEventListener('pointermove', (e) => {
+  if (e.pointerId !== stickPointerId) return;
+  e.preventDefault();
+  updateStick(e.clientX, e.clientY);
+});
+
+stickZone.addEventListener('pointerup', (e) => {
+  if (e.pointerId === stickPointerId) resetStick();
+});
+stickZone.addEventListener('pointercancel', (e) => {
+  if (e.pointerId === stickPointerId) resetStick();
+});
+
+function updateStick(clientX, clientY) {
+  const dx = clientX - stickOrigin.x;
+  const dy = clientY - stickOrigin.y;
+  const dist = Math.hypot(dx, dy);
+  const clamped = Math.min(dist, STICK_MAX_R);
+  const ang = Math.atan2(dy, dx);
+  const kx = Math.cos(ang) * clamped;
+  const ky = Math.sin(ang) * clamped;
+  stickKnob.style.transform = `translate(${kx}px, ${ky}px)`;
+
+  if (dist < 6) {
+    touchInput.mx = 0;
+    touchInput.my = 0;
+  } else {
+    touchInput.mx = kx / STICK_MAX_R;
+    touchInput.my = ky / STICK_MAX_R;
+  }
+}
+
+function bindTouchButton(el, field) {
+  let activePointer = null;
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sound.unlock();
+    activePointer = e.pointerId;
+    el.setPointerCapture(e.pointerId);
+    el.classList.add('pressed');
+    touchInput[field] = true;
+    vibrate(12);
+  });
+  const release = (e) => {
+    if (e.pointerId !== activePointer) return;
+    activePointer = null;
+    el.classList.remove('pressed');
+    touchInput[field] = false;
+  };
+  el.addEventListener('pointerup', release);
+  el.addEventListener('pointercancel', release);
+}
+
+bindTouchButton(btnAtk, 'atk');
+bindTouchButton(btnDash, 'dash');
+bindTouchButton(btnParry, 'guard');
+
+// Send combined input at ~60Hz while in match
+function pumpInput() {
+  if (currentPhase !== 'playing' && currentPhase !== 'countdown') return;
+
+  let kx = 0;
+  let ky = 0;
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) kx -= 1;
+  if (keys.has('KeyD') || keys.has('ArrowRight')) kx += 1;
+  if (keys.has('KeyW') || keys.has('ArrowUp')) ky -= 1;
+  if (keys.has('KeyS') || keys.has('ArrowDown')) ky += 1;
+
+  let mx = Math.abs(touchInput.mx) > 0.02 || Math.abs(touchInput.my) > 0.02 ? touchInput.mx : kx;
+  let my = Math.abs(touchInput.mx) > 0.02 || Math.abs(touchInput.my) > 0.02 ? touchInput.my : ky;
+  const mag = Math.hypot(mx, my);
+  if (mag > 1) {
+    mx /= mag;
+    my /= mag;
+  }
+
+  const atk = touchInput.atk || mouseInput.atk || keys.has('Space') || keys.has('KeyJ');
+  const dash = touchInput.dash || mouseInput.dash || keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyK');
+  const guard = touchInput.guard || keys.has('KeyE') || keys.has('KeyL') || keys.has('KeyQ');
+  const aimAngle = (mouseInput.atk || mouseInput.dash) && mouseInput.aimAngle !== null
+    ? Math.round(mouseInput.aimAngle * 100) / 100
+    : null;
+
+  const payload = {
+    type: 'input',
+    mx: Math.round(mx * 100) / 100,
+    my: Math.round(my * 100) / 100,
+    atk,
+    dash,
+    guard,
+    aimAngle,
+  };
+  const sig = JSON.stringify(payload);
+  if (sig !== lastInputSent) {
+    lastInputSent = sig;
+    send(payload);
+  }
+}
+
+// ================= GAME EVENTS -> VFX & SOUND =================
+function spawnParticles(x, y, color, count, speedMin, speedMax, sizeMin = 2.5, sizeMax = 6, life = 0.45) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = speedMin + Math.random() * (speedMax - speedMin);
+    particles.push({
+      x,
+      y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp,
+      r: sizeMin + Math.random() * (sizeMax - sizeMin),
+      color,
+      life,
+      maxLife: life,
+    });
+  }
+}
+
+function addFloatText(x, y, text, color, size = 20) {
+  floatTexts.push({ x, y, vy: -65, text, color, size, life: 0.9, maxLife: 0.9 });
+}
+
+function handleGameEvent(ev) {
+  switch (ev.type) {
+    case 'countdown':
+      sound.countdown(ev.value);
+      showBanner(String(ev.value), { duration: 850 });
+      break;
+    case 'fight':
+      sound.countdown(0);
+      showBanner('FIGHT!', { duration: 900 });
+      screenShake = 8;
+      break;
+    case 'suddenDeath':
+      sound.ko();
+      showBanner('SUDDEN DEATH!\nSTAGE SHRINKING!', { duration: 2200, sudden: true });
+      screenShake = 14;
+      break;
+    case 'slash':
+      sound.slash(ev.power);
+      slashes.push({
+        x: ev.x,
+        y: ev.y,
+        angle: ev.angle,
+        range: ev.range,
+        power: ev.power,
+        color: ev.color,
+        life: 0.22,
+        maxLife: 0.22,
+      });
+      break;
+    case 'dash':
+      sound.dash();
+      spawnParticles(ev.x, ev.y, ev.color, 10, 60, 220, 2, 5, 0.28);
+      break;
+    case 'hit':
+      sound.hit(ev.heavy);
+      screenShake = Math.max(screenShake, ev.heavy ? 18 : 8);
+      if (ev.heavy) {
+        flashAlpha = 0.16;
+        flashColor = ev.color;
+      }
+      if (ev.targetId === myId || ev.attackerId === myId) {
+        vibrate(ev.heavy ? [35, 25, 50] : 22);
+      }
+      spawnParticles(ev.x, ev.y, ev.color, ev.heavy ? 28 : 14, 140, ev.heavy ? 520 : 320, 3, 7, 0.45);
+      spawnParticles(ev.x, ev.y, '#ffffff', ev.heavy ? 12 : 6, 80, 280, 2, 4, 0.3);
+      addFloatText(ev.x, ev.y - 26, `+${ev.dmg}%`, ev.heavy ? '#ffdf55' : '#ffffff', ev.heavy ? 26 : 19);
+      break;
+    case 'parry':
+      sound.parry();
+      screenShake = Math.max(screenShake, 15);
+      flashAlpha = 0.24;
+      flashColor = '#fff6aa';
+      if (ev.targetId === myId) vibrate([20, 20, 45]);
+      shockwaves.push({ x: ev.x, y: ev.y, r: 10, maxR: 150, color: '#fff380', life: 0.35, maxLife: 0.35 });
+      spawnParticles(ev.x, ev.y, '#fff380', 26, 160, 460, 3, 6, 0.45);
+      addFloatText(ev.x, ev.y - 32, 'PERFECT PARRY!', '#fff380', 24);
+      break;
+    case 'guardHit':
+      sound.bumper();
+      spawnParticles(ev.x, ev.y, '#a8e8ff', 10, 80, 240, 2, 4, 0.25);
+      break;
+    case 'guardBreak':
+      sound.ko();
+      screenShake = Math.max(screenShake, 14);
+      spawnParticles(ev.x, ev.y, '#ff5577', 22, 120, 360, 3, 6, 0.5);
+      addFloatText(ev.x, ev.y - 32, 'GUARD BREAK!', '#ff4466', 23);
+      break;
+    case 'shieldBreak':
+      sound.parry();
+      shockwaves.push({ x: ev.x, y: ev.y, r: 14, maxR: 95, color: '#66d9ff', life: 0.3, maxLife: 0.3 });
+      addFloatText(ev.x, ev.y - 28, 'SHIELD BLOCK!', '#66d9ff', 20);
+      break;
+    case 'bumper':
+      sound.bumper();
+      bumperFlash.set(`${ev.x},${ev.y}`, 1.0);
+      spawnParticles(ev.x, ev.y, '#00f0ff', 10, 90, 240, 2, 4, 0.25);
+      break;
+    case 'shockwave':
+      sound.explosion();
+      screenShake = Math.max(screenShake, 16);
+      shockwaves.push({ x: ev.x, y: ev.y, r: 15, maxR: ev.radius, color: ev.color, life: 0.42, maxLife: 0.42 });
+      break;
+    case 'explosion':
+      sound.explosion();
+      screenShake = Math.max(screenShake, 22);
+      flashAlpha = 0.2;
+      flashColor = '#ff8844';
+      shockwaves.push({ x: ev.x, y: ev.y, r: 16, maxR: ev.radius, color: '#ff7733', life: 0.45, maxLife: 0.45 });
+      spawnParticles(ev.x, ev.y, '#ffaa33', 34, 120, 520, 3, 8, 0.55);
+      break;
+    case 'itemPickup': {
+      sound.pickup();
+      const meta = ITEM_META[ev.itemType];
+      if (meta) {
+        addFloatText(ev.x, ev.y - 24, `${meta.label} ${meta.name}`, meta.color, 18);
+        spawnParticles(ev.x, ev.y, meta.color, 16, 80, 260, 2.5, 5, 0.4);
+      }
+      break;
+    }
+    case 'ko': {
+      sound.ko();
+      screenShake = Math.max(screenShake, 26);
+      flashAlpha = 0.28;
+      flashColor = ev.color;
+      if (ev.playerId === myId || ev.killerId === myId) vibrate([60, 30, 80]);
+      shockwaves.push({ x: ev.x, y: ev.y, r: 15, maxR: 260, color: ev.color, life: 0.55, maxLife: 0.55 });
+      spawnParticles(ev.x, ev.y, ev.color, 46, 150, 620, 3, 9, 0.7);
+      spawnParticles(ev.x, ev.y, '#ffffff', 18, 120, 420, 2, 5, 0.5);
+      addFloatText(ev.x, ev.y, 'RING OUT!', ev.color, 30);
+      const msg = ev.killerName
+        ? `💥 <strong>${escapeHtml(ev.killerName)}</strong> が <strong>${escapeHtml(ev.playerName)}</strong> を吹き飛ばした！`
+        : `💀 <strong>${escapeHtml(ev.playerName)}</strong> が場外落下！`;
+      pushKillFeed(msg, ev.color);
+      break;
+    }
+    case 'respawn':
+      shockwaves.push({ x: ev.x, y: ev.y, r: 60, maxR: 8, color: ev.color, life: 0.3, maxLife: 0.3 });
+      break;
+    case 'gameOver':
+      sound.victory();
+      break;
+  }
+}
+
+// ================= CANVAS RENDERING =================
+function resizeCanvas() {
+  const wrap = document.getElementById('stage-wrap');
+  const rect = wrap.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  view.width = rect.width;
+  view.height = rect.height;
+  // Fit 1200x800 arena nicely with room for HUD (tighter margins on landscape phones)
+  const compactLandscape = rect.height <= 520 && rect.width > rect.height;
+  const padX = compactLandscape ? 12 : 24;
+  const padY = compactLandscape ? 26 : 48;
+  const scaleX = (rect.width - padX) / ARENA_W;
+  const scaleY = (rect.height - padY) / ARENA_H;
+  view.scale = Math.max(0.2, Math.min(scaleX, scaleY));
+  view.offsetX = (rect.width - ARENA_W * view.scale) / 2;
+  view.offsetY = (rect.height - ARENA_H * view.scale) / 2 + (compactLandscape ? 8 : 12);
+}
+
+window.addEventListener('resize', () => {
+  resizeCanvas();
+  updateRotateOverlay();
+});
+window.addEventListener('orientationchange', () => setTimeout(() => {
+  resizeCanvas();
+  updateRotateOverlay();
+}, 150));
+
+function lerpAngle(a, b, t) {
+  let diff = b - a;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
+
+function drawBackground(time) {
+  const grad = ctx.createRadialGradient(
+    view.width / 2, view.height / 2, 40,
+    view.width / 2, view.height / 2, Math.max(view.width, view.height) * 0.75
+  );
+  grad.addColorStop(0, '#0f1b38');
+  grad.addColorStop(0.55, '#091024');
+  grad.addColorStop(1, '#040712');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, view.width, view.height);
+
+  // Subtle moving cyber grid in abyss
+  ctx.save();
+  ctx.strokeStyle = 'rgba(0, 210, 255, 0.06)';
+  ctx.lineWidth = 1;
+  const gridSize = 48;
+  const shift = (time * 18) % gridSize;
+  ctx.beginPath();
+  for (let x = shift; x < view.width; x += gridSize) {
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, view.height);
+  }
+  for (let y = shift; y < view.height; y += gridSize) {
+    ctx.moveTo(0, y);
+    ctx.lineTo(view.width, y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function traceStagePath(stageId, shrink) {
+  ctx.beginPath();
+  if (stageId === 'ring') {
+    const r = STAGE_GEOM.ring.baseRadius * shrink;
+    ctx.arc(CX, CY, r, 0, Math.PI * 2);
+  } else if (stageId === 'cross') {
+    const w = STAGE_GEOM.cross.armHalfW * shrink;
+    const l = STAGE_GEOM.cross.armHalfL * shrink;
+    ctx.moveTo(CX - w, CY - l);
+    ctx.lineTo(CX + w, CY - l);
+    ctx.lineTo(CX + w, CY - w);
+    ctx.lineTo(CX + l, CY - w);
+    ctx.lineTo(CX + l, CY + w);
+    ctx.lineTo(CX + w, CY + w);
+    ctx.lineTo(CX + w, CY + l);
+    ctx.lineTo(CX - w, CY + l);
+    ctx.lineTo(CX - w, CY + w);
+    ctx.lineTo(CX - l, CY + w);
+    ctx.lineTo(CX - l, CY - w);
+    ctx.lineTo(CX - w, CY - w);
+    ctx.closePath();
+  } else if (stageId === 'ice') {
+    const r = STAGE_GEOM.ice.baseRadius * shrink;
+    const cut = r * (Math.SQRT2 - 1);
+    const pts = [
+      [CX - cut, CY - r], [CX + cut, CY - r],
+      [CX + r, CY - cut], [CX + r, CY + cut],
+      [CX + cut, CY + r], [CX - cut, CY + r],
+      [CX - r, CY + cut], [CX - r, CY - cut],
+    ];
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+  }
+}
+
+function drawStage(time) {
+  const stageId = (gameState && gameState.stageId) || (lobbyState && lobbyState.stageId) || 'ring';
+  const shrink = (gameState && gameState.shrink) || 1.0;
+  const sudden = Boolean(gameState && gameState.suddenDeath);
+
+  // Ghost outline of original full arena when shrinking
+  if (shrink < 0.995) {
+    ctx.save();
+    traceStagePath(stageId, 1.0);
+    ctx.strokeStyle = 'rgba(255, 50, 100, 0.25)';
+    ctx.setLineDash([10, 10]);
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Stage platform shadow / depth
+  ctx.save();
+  ctx.translate(0, 14);
+  traceStagePath(stageId, shrink);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+  ctx.fill();
+  ctx.restore();
+
+  // Main stage fill + clipped grid
+  ctx.save();
+  traceStagePath(stageId, shrink);
+  const floorGrad = ctx.createRadialGradient(CX, CY, 30, CX, CY, 380);
+  if (stageId === 'ice') {
+    floorGrad.addColorStop(0, '#17385c');
+    floorGrad.addColorStop(1, '#0d2240');
+  } else if (stageId === 'cross') {
+    floorGrad.addColorStop(0, '#231642');
+    floorGrad.addColorStop(1, '#120c28');
+  } else {
+    floorGrad.addColorStop(0, '#16254c');
+    floorGrad.addColorStop(1, '#0c152e');
+  }
+  ctx.fillStyle = floorGrad;
+  ctx.fill();
+
+  ctx.clip();
+  // Stage floor grid
+  ctx.strokeStyle = stageId === 'ice' ? 'rgba(130, 230, 255, 0.14)' : 'rgba(0, 240, 255, 0.1)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let x = CX - 400; x <= CX + 400; x += 50) {
+    ctx.moveTo(x, CY - 400);
+    ctx.lineTo(x, CY + 400);
+  }
+  for (let y = CY - 400; y <= CY + 400; y += 50) {
+    ctx.moveTo(CX - 400, y);
+    ctx.lineTo(CX + 400, y);
+  }
+  ctx.stroke();
+
+  // Center emblem
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(CX, CY, 62, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+
+  // Glowing neon rim
+  ctx.save();
+  traceStagePath(stageId, shrink);
+  const pulse = 0.5 + 0.5 * Math.sin(time * (sudden ? 10 : 3));
+  const rimColor = sudden
+    ? `rgba(255, 45, 110, ${0.75 + 0.25 * pulse})`
+    : stageId === 'ice'
+      ? '#66eeff'
+      : stageId === 'cross'
+        ? '#c755ff'
+        : '#00f0ff';
+  ctx.strokeStyle = rimColor;
+  ctx.lineWidth = sudden ? 6 : 4.5;
+  ctx.shadowColor = rimColor;
+  ctx.shadowBlur = sudden ? 24 : 16;
+  ctx.stroke();
+  ctx.restore();
+
+  // Stage-specific features
+  if (stageId === 'ring') {
+    for (const b of STAGE_GEOM.ring.bumpers) {
+      const key = `${b.x},${b.y}`;
+      const fl = bumperFlash.get(key) || 0;
+      if (fl > 0) bumperFlash.set(key, Math.max(0, fl - 0.06));
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r + fl * 6, 0, Math.PI * 2);
+      ctx.fillStyle = fl > 0 ? '#ffffff' : '#18345e';
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = fl > 0 ? '#ffef77' : '#00f0ff';
+      ctx.shadowColor = '#00f0ff';
+      ctx.shadowBlur = 12 + fl * 16;
+      ctx.stroke();
+      ctx.restore();
+    }
+  } else if (stageId === 'cross') {
+    for (const pad of STAGE_GEOM.cross.boostPads) {
+      ctx.save();
+      ctx.translate(pad.x, pad.y);
+      ctx.rotate(Math.atan2(pad.dy, pad.dx));
+      ctx.beginPath();
+      ctx.arc(0, 0, pad.r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0, 240, 255, 0.14)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(0, 240, 255, 0.6)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Animated chevrons
+      const shift = ((time * 40) % 18) - 9;
+      ctx.strokeStyle = '#66ffff';
+      ctx.lineWidth = 3;
+      for (let i = -1; i <= 1; i++) {
+        const ox = i * 11 + shift * 0.5;
+        ctx.beginPath();
+        ctx.moveTo(ox - 6, -10);
+        ctx.lineTo(ox + 4, 0);
+        ctx.lineTo(ox - 6, 10);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  } else if (stageId === 'ice') {
+    const core = STAGE_GEOM.ice.core;
+    const warn = (gameState && gameState.pulseWarning) || 0;
+    if (warn > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(core.x, core.y, 42 + warn * 178, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(100, 235, 255, ${0.18 + warn * 0.55})`;
+      ctx.lineWidth = 3;
+      ctx.setLineDash([8, 6]);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(core.x, core.y, core.r, 0, Math.PI * 2);
+    const cg = ctx.createRadialGradient(core.x, core.y, 4, core.x, core.y, core.r);
+    cg.addColorStop(0, warn > 0 ? '#ffffff' : '#99f6ff');
+    cg.addColorStop(1, warn > 0 ? '#00b8ff' : '#14446e');
+    ctx.fillStyle = cg;
+    ctx.shadowColor = '#55e6ff';
+    ctx.shadowBlur = 18 + warn * 26;
+    ctx.fill();
+    ctx.strokeStyle = '#c8fbff';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawItems(time) {
+  if (!gameState) return;
+  for (const it of gameState.items || []) {
+    const meta = ITEM_META[it.type] || { label: '★', color: '#ffffff' };
+    const bob = Math.sin(time * 5 + it.id) * 4;
+    ctx.save();
+    ctx.translate(it.x, it.y + bob);
+    // Pulsing glow halo
+    ctx.beginPath();
+    ctx.arc(0, 0, 21 + Math.sin(time * 8) * 2, 0, Math.PI * 2);
+    ctx.fillStyle = meta.color + '28';
+    ctx.fill();
+    ctx.strokeStyle = meta.color;
+    ctx.lineWidth = 2.5;
+    ctx.shadowColor = meta.color;
+    ctx.shadowBlur = 14;
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.font = '20px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(meta.label, 0, 1);
+    ctx.restore();
+  }
+}
+
+function drawProjectiles(time) {
+  if (!gameState) return;
+  for (const pr of gameState.projectiles || []) {
+    const pulse = 1 + 0.16 * Math.sin(time * 24);
+    ctx.save();
+    ctx.translate(pr.x, pr.y);
+    ctx.beginPath();
+    ctx.arc(0, 0, 14 * pulse, 0, Math.PI * 2);
+    ctx.fillStyle = '#ff6622';
+    ctx.shadowColor = '#ff5500';
+    ctx.shadowBlur = 20;
+    ctx.fill();
+    ctx.strokeStyle = '#fff599';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawPlayers(time, dt) {
+  if (!gameState) return;
+
+  for (const p of gameState.players) {
+    let sp = smoothPlayers.get(p.id);
+    if (!sp) {
+      sp = { x: p.x, y: p.y, a: p.a, trail: [], wasAlive: p.alive };
+      smoothPlayers.set(p.id, sp);
+    }
+
+    // Snap on respawn or large jump
+    const dist = Math.hypot(p.x - sp.x, p.y - sp.y);
+    if (!sp.wasAlive && p.alive || dist > 220) {
+      sp.x = p.x;
+      sp.y = p.y;
+      sp.a = p.a;
+      sp.trail = [];
+    } else {
+      const factor = Math.min(1, dt * 26);
+      sp.x += (p.x - sp.x) * factor;
+      sp.y += (p.y - sp.y) * factor;
+      sp.a = lerpAngle(sp.a, p.a, Math.min(1, dt * 28));
+    }
+    sp.wasAlive = p.alive;
+
+    if (!p.alive) continue;
+
+    // Dash / high-speed afterimage trail
+    const speed = Math.hypot(p.vx, p.vy);
+    if (p.dash || speed > 520 || p.overdrive) {
+      sp.trail.push({ x: sp.x, y: sp.y, a: sp.a, alpha: 0.55 });
+      if (sp.trail.length > 7) sp.trail.shift();
+    }
+    for (let i = sp.trail.length - 1; i >= 0; i--) {
+      sp.trail[i].alpha -= dt * 3.2;
+      if (sp.trail[i].alpha <= 0) sp.trail.splice(i, 1);
+    }
+
+    // Draw trail ghosts
+    for (const tr of sp.trail) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, tr.alpha * 0.6);
+      ctx.beginPath();
+      ctx.arc(tr.x, tr.y, 20, 0, Math.PI * 2);
+      ctx.fillStyle = p.color.primary;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Blink during invulnerability
+    if (p.invuln && Math.floor(time * 20) % 2 === 0 && !p.dash) {
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+    } else {
+      ctx.save();
+    }
+
+    ctx.translate(sp.x, sp.y);
+
+    // Charge-up Smash aim cone & expanding ring
+    if (p.charge > 0.04) {
+      const ratio = Math.min(1, p.charge / 1.05);
+      const range = 74 + ratio * 34;
+      const halfCone = 1.05 + ratio * 0.22;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, range, sp.a - halfCone, sp.a + halfCone);
+      ctx.closePath();
+      ctx.fillStyle = ratio > 0.65 ? 'rgba(255, 235, 90, 0.22)' : `${p.color.primary}22`;
+      ctx.fill();
+      ctx.strokeStyle = ratio > 0.65 ? '#ffef66' : p.color.primary;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Overdrive aura
+    if (p.overdrive) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, 31 + Math.sin(time * 22) * 3, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ffe600';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 6]);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Aura Shield bubble
+    if (p.shield) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, 30, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(85, 214, 255, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = '#66e0ff';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Active Guard / Parry barrier
+    if (p.guard || p.parry) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, 32, 0, Math.PI * 2);
+      ctx.fillStyle = p.parry ? 'rgba(255, 245, 130, 0.32)' : 'rgba(180, 230, 255, 0.18)';
+      ctx.fill();
+      ctx.strokeStyle = p.parry ? '#fff380' : '#ffffff';
+      ctx.lineWidth = p.parry ? 4.5 : 3;
+      ctx.shadowColor = p.parry ? '#fff380' : '#00f0ff';
+      ctx.shadowBlur = p.parry ? 20 : 10;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Dash cooldown arc around feet
+    if (p.dashCd > 0) {
+      const readyRatio = Math.max(0, 1 - p.dashCd / 1.05);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, 27, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * readyRatio);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Fighter Body (rotated to facing angle)
+    ctx.save();
+    ctx.rotate(sp.a);
+
+    // Outer glow disc
+    ctx.beginPath();
+    ctx.arc(0, 0, 22, 0, Math.PI * 2);
+    ctx.fillStyle = p.color.dark;
+    ctx.shadowColor = p.color.primary;
+    ctx.shadowBlur = p.charge > 0.4 ? 26 : 14;
+    ctx.fill();
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = p.charge > 0.65 ? '#fff380' : p.color.primary;
+    ctx.stroke();
+
+    // Sleek directional nose / striker blade
+    ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.moveTo(27, 0);
+    ctx.lineTo(10, -12);
+    ctx.lineTo(14, 0);
+    ctx.lineTo(10, 12);
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    // Inner core
+    ctx.beginPath();
+    ctx.arc(-2, 0, 9, 0, Math.PI * 2);
+    ctx.fillStyle = p.color.primary;
+    ctx.fill();
+    ctx.restore();
+
+    // Held bomb icon above head
+    if (p.bomb) {
+      ctx.font = '18px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('💣', 0, -32);
+    }
+
+    // Stun / Guard-broken stars
+    if (p.stun || p.guardBroken) {
+      for (let i = 0; i < 3; i++) {
+        const ang = time * 8 + (i * Math.PI * 2) / 3;
+        ctx.fillStyle = '#ffee55';
+        ctx.beginPath();
+        ctx.arc(Math.cos(ang) * 20, -24 + Math.sin(ang) * 6, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Overhead Name + Damage %
+    ctx.font = '700 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = p.id === myId ? '#ffffff' : '#d6e4ff';
+    ctx.fillText(p.id === myId ? `▼ ${p.name}` : p.name, 0, -34 - (p.bomb ? 14 : 0));
+
+    ctx.font = '900 13px sans-serif';
+    ctx.fillStyle = damageColor(p.dmg);
+    ctx.fillText(`${p.dmg}%`, 0, 38);
+
+    ctx.restore();
+  }
+}
+
+function drawVfx(dt) {
+  // Slash crescents
+  for (let i = slashes.length - 1; i >= 0; i--) {
+    const s = slashes[i];
+    s.life -= dt;
+    if (s.life <= 0) {
+      slashes.splice(i, 1);
+      continue;
+    }
+    const alpha = s.life / s.maxLife;
+    const half = 1.0 + s.power * 0.24;
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.rotate(s.angle);
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    ctx.arc(0, 0, s.range * (0.85 + 0.2 * (1 - alpha)), -half, half);
+    ctx.strokeStyle = s.power > 0.55 ? '#fff380' : s.color;
+    ctx.lineWidth = (12 + s.power * 16) * alpha;
+    ctx.lineCap = 'round';
+    ctx.shadowColor = s.color;
+    ctx.shadowBlur = 18;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Shockwaves
+  for (let i = shockwaves.length - 1; i >= 0; i--) {
+    const w = shockwaves[i];
+    w.life -= dt;
+    if (w.life <= 0) {
+      shockwaves.splice(i, 1);
+      continue;
+    }
+    const p = 1 - w.life / w.maxLife;
+    const rad = w.r + (w.maxR - w.r) * p;
+    ctx.save();
+    ctx.globalAlpha = 1 - p;
+    ctx.beginPath();
+    ctx.arc(w.x, w.y, Math.max(1, rad), 0, Math.PI * 2);
+    ctx.strokeStyle = w.color;
+    ctx.lineWidth = 6 * (1 - p) + 1.5;
+    ctx.shadowColor = w.color;
+    ctx.shadowBlur = 16;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const pt = particles[i];
+    pt.life -= dt;
+    if (pt.life <= 0) {
+      particles.splice(i, 1);
+      continue;
+    }
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.vx *= 0.94;
+    pt.vy *= 0.94;
+    const alpha = pt.life / pt.maxLife;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = pt.color;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, pt.r * alpha, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Floating combat texts
+  for (let i = floatTexts.length - 1; i >= 0; i--) {
+    const ft = floatTexts[i];
+    ft.life -= dt;
+    if (ft.life <= 0) {
+      floatTexts.splice(i, 1);
+      continue;
+    }
+    ft.y += ft.vy * dt;
+    ft.vy *= 0.94;
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, (ft.life / ft.maxLife) * 1.4);
+    ctx.font = `900 ${ft.size}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = ft.color;
+    ctx.shadowColor = '#000000';
+    ctx.shadowBlur = 6;
+    ctx.fillText(ft.text, ft.x, ft.y);
+    ctx.restore();
+  }
+}
+
+let lastFrameTime = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+  lastFrameTime = now;
+  const time = now / 1000;
+
+  pumpInput();
+
+  drawBackground(time);
+
+  ctx.save();
+  // Apply screen shake
+  let sx = 0;
+  let sy = 0;
+  if (screenShake > 0.2) {
+    sx = (Math.random() - 0.5) * screenShake;
+    sy = (Math.random() - 0.5) * screenShake;
+    screenShake *= 0.86;
+  } else {
+    screenShake = 0;
+  }
+
+  ctx.translate(view.offsetX + sx, view.offsetY + sy);
+  ctx.scale(view.scale, view.scale);
+
+  drawStage(time);
+  drawItems(time);
+  drawProjectiles(time);
+  drawPlayers(time, dt);
+  drawVfx(dt);
+  ctx.restore();
+
+  if (flashAlpha > 0.005) {
+    ctx.save();
+    ctx.fillStyle = flashColor;
+    ctx.globalAlpha = flashAlpha;
+    ctx.fillRect(0, 0, view.width, view.height);
+    ctx.restore();
+    flashAlpha *= 0.84;
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// Init
+async function bootstrap() {
+  resizeCanvas();
+  const savedName = localStorage.getItem('nk_name') || '';
+  if (savedName) {
+    entryNameInput.value = savedName;
+    inputName.value = savedName;
+  }
+
+  const params = new URLSearchParams(location.search);
+  const urlRoom = (params.get('room') || '').trim();
+  const urlRelay = params.get('relay');
+  const urlMode = params.get('mode');
+  if (urlRelay === 'mqtt' || urlRelay === 'nostr') {
+    preferredRelay = urlRelay;
+  }
+
+  // Probe whether we're running on local Node server (server.mjs) or static hosting (GitHub Pages)
+  localServerInfo = await detectLocalServer(650);
+  if (localServerInfo) {
+    modeSwitchWrap.classList.remove('hidden');
+    btnEntryLocal.classList.remove('hidden');
+    if (urlMode === 'ws') {
+      preferredMode = 'ws';
+    }
+  } else {
+    preferredMode = 'p2p';
+  }
+  updateEntryModeUI();
+
+  if (urlRoom) {
+    entryRoomInput.value = urlRoom;
+    if (preferredMode === 'ws' && localServerInfo) {
+      connectWS(urlRoom);
+    } else {
+      connectP2P({ roomCode: urlRoom, soloOffline: false });
+    }
+  } else {
+    switchPhase('entry');
+  }
+
+  requestAnimationFrame(loop);
+}
+
+bootstrap();

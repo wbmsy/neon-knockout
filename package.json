@@ -1,0 +1,14 @@
+{
+  "name": "neon-knockout",
+  "version": "1.0.0",
+  "description": "2-10 player online P2P (GitHub Pages) & local Wi-Fi 2D arena knockback action game for smartphones and PCs",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "start:ngrok": "node server.mjs --ngrok",
+    "build:pages": "node scripts/build-pages.mjs dist"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

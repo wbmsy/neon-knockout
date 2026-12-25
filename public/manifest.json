@@ -1,0 +1,11 @@
+{
+  "name": "NEON KNOCKOUT",
+  "short_name": "NEON KO",
+  "description": "最大10人！合言葉でオンラインP2P＆Wi-Fi 吹き飛ばしアリーナバトル",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#070b18",
+  "theme_color": "#070b18"
+}
