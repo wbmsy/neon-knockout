@@ -773,7 +773,9 @@ function renderLobby() {
     if (p.id === myId) badges.push('<span class="badge you">YOU</span>');
     if (p.isHost) badges.push('<span class="badge host">HOST</span>');
     if (p.isBot) badges.push('<span class="badge bot">CPU</span>');
-    if (p.ready && !p.isHost) badges.push('<span class="badge ready">READY</span>');
+    if (!p.isHost && !p.isBot) {
+      badges.push(p.ready ? '<span class="badge ready">READY</span>' : '<span class="badge waiting">準備中</span>');
+    }
 
     div.innerHTML = `
       <div class="player-dot" style="background:${p.color.primary};box-shadow:0 0 10px ${p.color.primary}"></div>
@@ -822,11 +824,25 @@ function renderLobby() {
   btnItemsToggle.classList.toggle('active', lobbyState.itemsEnabled);
   btnItemsToggle.disabled = !host;
 
-  // Ready button text for guest
+  // Ready button text for guest & Start button lock for host
   const me = players.find((x) => x.id === myId);
   if (me) {
     myReady = me.ready;
     btnReady.textContent = myReady ? '準備完了 ✓ (キャンセル)' : '準備OK';
+  }
+
+  if (host) {
+    const notReadyGuests = players.filter((p) => !p.isBot && !p.isHost && !p.ready);
+    if (players.length < 2) {
+      btnStart.disabled = true;
+      btnStart.textContent = 'バトル開始！（2人以上必要）';
+    } else if (notReadyGuests.length > 0) {
+      btnStart.disabled = true;
+      btnStart.textContent = `全員の準備待ち（あと${notReadyGuests.length}人）`;
+    } else {
+      btnStart.disabled = false;
+      btnStart.textContent = 'バトル開始！';
+    }
   }
 }
 
