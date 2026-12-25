@@ -1,25 +1,17 @@
 import { GameRoom, TICK_RATE, MAX_PLAYERS } from './lib/gameEngine.mjs';
 
-const TRYSTERO_URLS = {
-  nostr: 'https://cdn.jsdelivr.net/npm/trystero@0.22.0/nostr/+esm',
-  mqtt: 'https://cdn.jsdelivr.net/npm/trystero@0.22.0/mqtt/+esm',
-  torrent: 'https://cdn.jsdelivr.net/npm/trystero@0.22.0/torrent/+esm',
-};
+const SECP256K1_URL = 'https://cdn.jsdelivr.net/npm/@noble/secp256k1@3.0.0/+esm';
 
-export const P2P_STRATEGIES = ['nostr', 'mqtt', 'torrent'];
+export const P2P_STRATEGIES = ['nostr', 'mqtt'];
 
 /**
- * Live-verified signaling endpoints per strategy.
- * Trystero's built-in default Nostr shuffle picks several dead / auth-required /
- * whitelist-only relays for our APP_ID, and several default MQTT/Torrent endpoints
- * fail WebSocket handshakes. Passing explicit verified relayUrls ensures fast,
- * reliable peer discovery for all clients on the same room code.
+ * Live-verified, low-latency signaling & fallback endpoints.
+ * All Nostr relays run on standard port 443 and were verified with 5KB payloads & 15Hz bursts.
  */
 export const VERIFIED_RELAYS = {
   nostr: [
     'wss://yabu.me/v2',
     'wss://nostr.bitcoiner.social',
-    'wss://offchain.pub',
     'wss://nostr.sathoarder.com',
     'wss://relay.primal.net',
     'wss://nos.lol',
@@ -28,29 +20,110 @@ export const VERIFIED_RELAYS = {
     'wss://broker.emqx.io:8084/mqtt',
     'wss://broker-cn.emqx.io:8084/mqtt',
   ],
-  torrent: [
-    'wss://tracker.openwebtorrent.com',
-    'wss://tracker.novage.com.ua',
-  ],
 };
 
-const APP_ID = 'neon-knockout-arena-p2p-v1';
-
+// Keep STUN server list minimal (2 fast global endpoints) so Trickle ICE gathers fast
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
-const DISCOVERY_TIMEOUT_MS = 2400;
-const DISCOVERY_PEER_GRACE_MS = 1200;
+const NOSTR_BASE_KIND = 25000;
+const NOSTR_KIND_SPAN = 4000;
+const CLOCK_SKEW_SEC = 90;
+
+const DISCOVERY_TIMEOUT_MS = 1800;
+const DISCOVERY_PEER_GRACE_MS = 1000;
+const PRESENCE_INTERVAL_MS = 2800;
 const SYNC_INTERVAL_MS = 900;
-const RELAY_MONITOR_INTERVAL_MS = 500;
+const PEER_STALE_MS = 11500;
+const RTC_HANDSHAKE_TIMEOUT_MS = 14000;
+const RTC_RETRY_COOLDOWN_MS = 12000;
 const RELAY_FALLBACK_TIMEOUT_MS = 4500;
 const HOST_CLAIM_COOLDOWN_MS = 700;
+const RELAY_STATE_TICK_DIVISOR = 4; // 60Hz / 4 = 15Hz over relay fallback (vs 30Hz over direct WebRTC)
 
 const RANDOM_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const PEER_ID_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function randomId(len = 14) {
+  const bytes = new Uint8Array(len);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += PEER_ID_ALPHABET[bytes[i] % PEER_ID_ALPHABET.length];
+  }
+  return out;
+}
+
+function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+/**
+ * Pure-JS SHA-256 (works identically in both HTTPS and non-HTTPS contexts, Node & browser).
+ */
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256Bytes(input) {
+  const bytes = typeof input === 'string' ? textEncoder.encode(input) : input;
+  const bitLen = bytes.length * 8;
+  const paddedLen = ((bytes.length + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, h0, false); ov.setUint32(4, h1, false); ov.setUint32(8, h2, false); ov.setUint32(12, h3, false);
+  ov.setUint32(16, h4, false); ov.setUint32(20, h5, false); ov.setUint32(24, h6, false); ov.setUint32(28, h7, false);
+  return out;
+}
 
 /**
  * Normalize a user-entered passphrase so full-width / case / whitespace differences still match.
@@ -79,25 +152,16 @@ export function generateRandomRoomCode(len = 4) {
   return out;
 }
 
-async function hashRoomKey(normalizedKey) {
-  const data = new TextEncoder().encode(`nk-v1:${normalizedKey}`);
-  if (crypto?.subtle?.digest) {
-    const digest = await crypto.subtle.digest('SHA-256', data);
-    const hex = Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-    return `nk-${hex.slice(0, 24)}`;
+function hashRoomKey(normalizedKey) {
+  return `nk2-${bytesToHex(sha256Bytes(`neon-knockout-v2:${normalizedKey}`)).slice(0, 24)}`;
+}
+
+function deriveNostrKind(roomKey) {
+  let sum = 0;
+  for (let i = 0; i < roomKey.length; i++) {
+    sum = (sum * 31 + roomKey.charCodeAt(i)) % NOSTR_KIND_SPAN;
   }
-  // Fallback for non-secure HTTP contexts (e.g. LAN testing without HTTPS)
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (const b of data) {
-    h1 ^= b;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= b;
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return `nk-${(h1 >>> 0).toString(16)}${(h2 >>> 0).toString(16)}`;
+  return NOSTR_BASE_KIND + sum;
 }
 
 /**
@@ -105,21 +169,17 @@ async function hashRoomKey(normalizedKey) {
  * Returns < 0 if `a` has higher host priority than `b`.
  */
 export function compareHostPriority(a, b) {
-  // 1. Active match always wins so ongoing games are never interrupted
   if (Boolean(a.inMatch) !== Boolean(b.inMatch)) {
     return a.inMatch ? -1 : 1;
   }
-  // 2. Group with more human players wins over a solo room
   const aHumans = a.humanCount || 0;
   const bHumans = b.humanCount || 0;
   if ((aHumans > 1 || bHumans > 1) && aHumans !== bHumans) {
     return bHumans - aHumans;
   }
-  // 3. Earlier room joiner wins
   if (a.joinedAt !== b.joinedAt) {
     return a.joinedAt - b.joinedAt;
   }
-  // 4. Lexicographic peerId tiebreaker (100% deterministic across all peers)
   return String(a.peerId).localeCompare(String(b.peerId));
 }
 
@@ -127,29 +187,441 @@ function normalizeStrategy(strategy) {
   return P2P_STRATEGIES.includes(strategy) ? strategy : 'nostr';
 }
 
-function defaultModuleLoader(strategy) {
-  return import(TRYSTERO_URLS[strategy]);
+// ================= DIRECT NOSTR RELAY BUS =================
+let cachedSchnorr = null;
+async function loadSchnorr() {
+  if (cachedSchnorr) return cachedSchnorr;
+  const mod = await import(SECP256K1_URL);
+  cachedSchnorr = mod.schnorr;
+  return cachedSchnorr;
+}
+
+class NostrRelayBus {
+  constructor({ urls, roomKey, selfId, onEnvelope, onRelayCountChange }) {
+    this.urls = urls;
+    this.roomKey = roomKey;
+    this.selfId = selfId;
+    this.kind = deriveNostrKind(roomKey);
+    this.onEnvelope = onEnvelope;
+    this.onRelayCountChange = onRelayCountChange;
+
+    this.schnorr = null;
+    this.secretKey = null;
+    this.pubKeyHex = '';
+    this.conns = new Map(); // url -> { ws, subId, open, reconnectTimer, retryMs, openedAt }
+    this.seenIds = new Set();
+    this.closed = false;
+    this._lastOpenCount = 0;
+  }
+
+  async start() {
+    this.schnorr = await loadSchnorr();
+    const { secretKey, publicKey } = this.schnorr.keygen();
+    this.secretKey = secretKey;
+    this.pubKeyHex = bytesToHex(publicKey);
+
+    for (const url of this.urls) {
+      this._connectRelay(url);
+    }
+  }
+
+  _connectRelay(url) {
+    if (this.closed) return;
+    const prev = this.conns.get(url);
+    if (prev?.reconnectTimer) clearTimeout(prev.reconnectTimer);
+    const retryMs = prev ? Math.min(12000, prev.retryMs * 1.7) : 1800;
+
+    let ws;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      return;
+    }
+
+    const state = { ws, subId: 's_' + randomId(10), open: false, reconnectTimer: null, retryMs, openedAt: 0 };
+    this.conns.set(url, state);
+
+    ws.addEventListener('open', () => {
+      if (this.closed || this.conns.get(url) !== state) {
+        try { ws.close(); } catch {}
+        return;
+      }
+      state.open = true;
+      state.retryMs = 1800;
+      state.openedAt = Date.now();
+
+      // Clock-skew tolerant subscription (90s window)
+      const since = Math.floor(Date.now() / 1000) - CLOCK_SKEW_SEC;
+      const req = JSON.stringify([
+        'REQ',
+        state.subId,
+        { kinds: [this.kind], since, '#x': [this.roomKey] },
+      ]);
+      try { ws.send(req); } catch {}
+      this._notifyCount();
+    });
+
+    ws.addEventListener('message', (ev) => {
+      if (this.closed) return;
+      let frame;
+      try { frame = JSON.parse(ev.data); } catch { return; }
+      if (!Array.isArray(frame) || frame[0] !== 'EVENT') return;
+      const eventObj = frame[2];
+      if (!eventObj || !eventObj.id || typeof eventObj.content !== 'string') return;
+      if (this.seenIds.has(eventObj.id)) return;
+      this.seenIds.add(eventObj.id);
+      if (this.seenIds.size > 2000) {
+        // Trim oldest half
+        const arr = Array.from(this.seenIds);
+        this.seenIds = new Set(arr.slice(arr.length - 1000));
+      }
+      let env;
+      try { env = JSON.parse(eventObj.content); } catch { return; }
+      if (!env || env.from === this.selfId) return;
+      if (env.to && env.to !== this.selfId) return;
+      this.onEnvelope(env);
+    });
+
+    const onDrop = () => {
+      if (this.conns.get(url) !== state) return;
+      if (state.open) {
+        state.open = false;
+        this._notifyCount();
+      }
+      if (!this.closed) {
+        state.reconnectTimer = setTimeout(() => this._connectRelay(url), state.retryMs);
+      }
+    };
+
+    ws.addEventListener('close', onDrop);
+    ws.addEventListener('error', onDrop);
+  }
+
+  getOpenCount() {
+    let n = 0;
+    for (const c of this.conns.values()) {
+      if (c.open && c.ws.readyState === 1) n++;
+    }
+    return n;
+  }
+
+  _notifyCount() {
+    const count = this.getOpenCount();
+    if (count !== this._lastOpenCount) {
+      this._lastOpenCount = count;
+      this.onRelayCountChange(count);
+    }
+  }
+
+  async publish(envelope, { maxRelays = 0 } = {}) {
+    if (this.closed || !this.schnorr || !this.secretKey) return;
+    const openConns = [];
+    for (const c of this.conns.values()) {
+      if (c.open && c.ws.readyState === 1) openConns.push(c);
+    }
+    if (openConns.length === 0) return;
+
+    // Sort by earliest-opened (typically lowest-latency relay like yabu.me/v2 first)
+    openConns.sort((a, b) => a.openedAt - b.openedAt);
+    const targets = maxRelays > 0 ? openConns.slice(0, maxRelays) : openConns;
+
+    const content = JSON.stringify(envelope);
+    const created_at = Math.floor(Date.now() / 1000);
+    const tags = [['x', this.roomKey]];
+    const serialized = JSON.stringify([0, this.pubKeyHex, created_at, this.kind, tags, content]);
+    const idBytes = sha256Bytes(serialized);
+    const id = bytesToHex(idBytes);
+    const sigBytes = await this.schnorr.signAsync(idBytes, this.secretKey);
+    const sig = bytesToHex(sigBytes);
+    const frame = JSON.stringify([
+      'EVENT',
+      { id, pubkey: this.pubKeyHex, created_at, kind: this.kind, tags, content, sig },
+    ]);
+
+    this.seenIds.add(id);
+    for (const c of targets) {
+      try { c.ws.send(frame); } catch {}
+    }
+  }
+
+  close() {
+    this.closed = true;
+    for (const c of this.conns.values()) {
+      if (c.reconnectTimer) clearTimeout(c.reconnectTimer);
+      try {
+        if (c.ws.readyState === 1) {
+          c.ws.send(JSON.stringify(['CLOSE', c.subId]));
+        }
+        c.ws.close();
+      } catch {}
+    }
+    this.conns.clear();
+  }
+}
+
+// ================= ZERO-DEPENDENCY MQTT 3.1.1 OVER WEBSOCKET BUS =================
+function mqttEncodeStr(s) {
+  const b = textEncoder.encode(s);
+  const out = new Uint8Array(2 + b.length);
+  out[0] = (b.length >> 8) & 0xff;
+  out[1] = b.length & 0xff;
+  out.set(b, 2);
+  return out;
+}
+
+function mqttEncodeVarInt(n) {
+  const out = [];
+  do {
+    let d = n & 0x7f;
+    n >>= 7;
+    if (n > 0) d |= 0x80;
+    out.push(d);
+  } while (n > 0);
+  return new Uint8Array(out);
+}
+
+function concatBytes(...arrs) {
+  let len = 0;
+  for (const a of arrs) len += a.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const a of arrs) {
+    out.set(a, off);
+    off += a.length;
+  }
+  return out;
+}
+
+function mqttPacket(typeFlags, payload) {
+  return concatBytes(new Uint8Array([typeFlags]), mqttEncodeVarInt(payload.length), payload);
+}
+
+function mqttBuildConnect(clientId) {
+  const vh = concatBytes(mqttEncodeStr('MQTT'), new Uint8Array([4, 2, 0, 45]));
+  return mqttPacket(0x10, concatBytes(vh, mqttEncodeStr(clientId)));
+}
+
+function mqttBuildSubscribe(packetId, topic) {
+  const vh = new Uint8Array([(packetId >> 8) & 0xff, packetId & 0xff]);
+  return mqttPacket(0x82, concatBytes(vh, mqttEncodeStr(topic), new Uint8Array([0])));
+}
+
+function mqttBuildPublish(topic, text) {
+  return mqttPacket(0x30, concatBytes(mqttEncodeStr(topic), textEncoder.encode(text)));
+}
+
+const MQTT_PINGREQ = new Uint8Array([0xc0, 0x00]);
+
+class MqttRelayBus {
+  constructor({ urls, roomKey, selfId, onEnvelope, onRelayCountChange }) {
+    this.urls = urls;
+    this.topic = `nk2/${roomKey}`;
+    this.selfId = selfId;
+    this.onEnvelope = onEnvelope;
+    this.onRelayCountChange = onRelayCountChange;
+
+    this.conns = new Map();
+    this.seenIds = new Set();
+    this.closed = false;
+    this._lastOpenCount = 0;
+  }
+
+  async start() {
+    for (const url of this.urls) {
+      this._connectBroker(url);
+    }
+  }
+
+  _connectBroker(url) {
+    if (this.closed) return;
+    const prev = this.conns.get(url);
+    if (prev?.reconnectTimer) clearTimeout(prev.reconnectTimer);
+    if (prev?.pingTimer) clearInterval(prev.pingTimer);
+    const retryMs = prev ? Math.min(12000, prev.retryMs * 1.7) : 2000;
+
+    let ws;
+    try {
+      ws = new WebSocket(url, ['mqtt']);
+      ws.binaryType = 'arraybuffer';
+    } catch {
+      return;
+    }
+
+    const state = {
+      ws,
+      open: false,
+      buf: new Uint8Array(0),
+      reconnectTimer: null,
+      pingTimer: null,
+      retryMs,
+      openedAt: 0,
+    };
+    this.conns.set(url, state);
+
+    ws.addEventListener('open', () => {
+      if (this.closed || this.conns.get(url) !== state) {
+        try { ws.close(); } catch {}
+        return;
+      }
+      try {
+        ws.send(mqttBuildConnect('nk_' + randomId(12)));
+      } catch {}
+    });
+
+    ws.addEventListener('message', (ev) => {
+      if (this.closed || !(ev.data instanceof ArrayBuffer)) return;
+      const chunk = new Uint8Array(ev.data);
+      state.buf = state.buf.length === 0 ? chunk : concatBytes(state.buf, chunk);
+      this._drainMqttBuffer(url, state);
+    });
+
+    const onDrop = () => {
+      if (this.conns.get(url) !== state) return;
+      if (state.pingTimer) {
+        clearInterval(state.pingTimer);
+        state.pingTimer = null;
+      }
+      if (state.open) {
+        state.open = false;
+        this._notifyCount();
+      }
+      if (!this.closed) {
+        state.reconnectTimer = setTimeout(() => this._connectBroker(url), state.retryMs);
+      }
+    };
+
+    ws.addEventListener('close', onDrop);
+    ws.addEventListener('error', onDrop);
+  }
+
+  _drainMqttBuffer(url, state) {
+    let i = 0;
+    const buf = state.buf;
+    while (i + 2 <= buf.length) {
+      const type = buf[i] >> 4;
+      let j = i + 1;
+      let mult = 1;
+      let rem = 0;
+      let b;
+      let incomplete = false;
+      do {
+        if (j >= buf.length) { incomplete = true; break; }
+        b = buf[j++];
+        rem += (b & 0x7f) * mult;
+        mult *= 128;
+      } while (b & 0x80);
+      if (incomplete || j + rem > buf.length) break;
+
+      const bodyStart = j;
+      const bodyEnd = j + rem;
+      i = bodyEnd;
+
+      if (type === 2) {
+        // CONNACK
+        if (!state.open) {
+          state.open = true;
+          state.retryMs = 2000;
+          state.openedAt = Date.now();
+          try { state.ws.send(mqttBuildSubscribe(1, this.topic)); } catch {}
+          state.pingTimer = setInterval(() => {
+            if (state.ws.readyState === 1) {
+              try { state.ws.send(MQTT_PINGREQ); } catch {}
+            }
+          }, 25000);
+          this._notifyCount();
+        }
+      } else if (type === 3 && bodyEnd - bodyStart >= 2) {
+        // PUBLISH
+        const tlen = (buf[bodyStart] << 8) | buf[bodyStart + 1];
+        const pStart = bodyStart + 2 + tlen;
+        if (pStart <= bodyEnd) {
+          const text = textDecoder.decode(buf.subarray(pStart, bodyEnd));
+          let env;
+          try { env = JSON.parse(text); } catch { continue; }
+          if (!env || env.from === this.selfId) continue;
+          if (env.to && env.to !== this.selfId) continue;
+          if (env.mid) {
+            if (this.seenIds.has(env.mid)) continue;
+            this.seenIds.add(env.mid);
+            if (this.seenIds.size > 2000) {
+              const arr = Array.from(this.seenIds);
+              this.seenIds = new Set(arr.slice(arr.length - 1000));
+            }
+          }
+          this.onEnvelope(env);
+        }
+      }
+    }
+    state.buf = i > 0 ? buf.subarray(i) : buf;
+    void url;
+  }
+
+  getOpenCount() {
+    let n = 0;
+    for (const c of this.conns.values()) {
+      if (c.open && c.ws.readyState === 1) n++;
+    }
+    return n;
+  }
+
+  _notifyCount() {
+    const count = this.getOpenCount();
+    if (count !== this._lastOpenCount) {
+      this._lastOpenCount = count;
+      this.onRelayCountChange(count);
+    }
+  }
+
+  async publish(envelope, { maxRelays = 0 } = {}) {
+    if (this.closed) return;
+    const openConns = [];
+    for (const c of this.conns.values()) {
+      if (c.open && c.ws.readyState === 1) openConns.push(c);
+    }
+    if (openConns.length === 0) return;
+
+    openConns.sort((a, b) => a.openedAt - b.openedAt);
+    const targets = maxRelays > 0 ? openConns.slice(0, maxRelays) : openConns;
+    const withId = envelope.mid ? envelope : { ...envelope, mid: randomId(10) };
+    const pkt = mqttBuildPublish(this.topic, JSON.stringify(withId));
+    for (const c of targets) {
+      try { c.ws.send(pkt); } catch {}
+    }
+  }
+
+  close() {
+    this.closed = true;
+    for (const c of this.conns.values()) {
+      if (c.reconnectTimer) clearTimeout(c.reconnectTimer);
+      if (c.pingTimer) clearInterval(c.pingTimer);
+      try { c.ws.close(); } catch {}
+    }
+    this.conns.clear();
+  }
 }
 
 /**
- * Serverless WebRTC P2P Transport using Trystero (verified Nostr relays by default,
- * with verified MQTT and WebTorrent options & automatic zero-relay fallback).
- * Speaks the exact same JSON protocol as server.mjs so game.js can seamlessly run in
- * either P2P (GitHub Pages) or WebSocket (local Node server) mode.
+ * Serverless Hybrid P2P Transport:
+ * - Instant peer discovery & room matchmaking directly over live-verified Nostr/MQTT relays (<0.5s!)
+ * - Background True Trickle-ICE WebRTC DataChannel upgrade per peer (30Hz direct low-latency P2P)
+ * - Automatic seamless relay fallback (15Hz) for peers behind strict Symmetric NAT / carrier 4G/5G!
+ *
+ * Speaks the exact same JSON game protocol as server.mjs.
  */
 export class P2PTransport {
-  constructor({ onMessage, onStatus, moduleLoader, timing } = {}) {
+  constructor({ onMessage, onStatus, busFactory, timing } = {}) {
     this.onMessage = onMessage || (() => {});
     this.onStatus = onStatus || (() => {});
-    this._loadStrategyModule = moduleLoader || defaultModuleLoader;
+    this._busFactory = busFactory || null;
     this._timing = {
       discoveryTimeoutMs: timing?.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS,
       discoveryPeerGraceMs: timing?.discoveryPeerGraceMs ?? DISCOVERY_PEER_GRACE_MS,
+      presenceIntervalMs: timing?.presenceIntervalMs ?? PRESENCE_INTERVAL_MS,
       syncIntervalMs: timing?.syncIntervalMs ?? SYNC_INTERVAL_MS,
-      relayMonitorIntervalMs: timing?.relayMonitorIntervalMs ?? RELAY_MONITOR_INTERVAL_MS,
+      peerStaleMs: timing?.peerStaleMs ?? PEER_STALE_MS,
       relayFallbackTimeoutMs: timing?.relayFallbackTimeoutMs ?? RELAY_FALLBACK_TIMEOUT_MS,
       hostClaimCooldownMs: timing?.hostClaimCooldownMs ?? HOST_CLAIM_COOLDOWN_MS,
-      hostLostJoinDelayMs: timing?.hostLostJoinDelayMs ?? 350,
+      hostLostJoinDelayMs: timing?.hostLostJoinDelayMs ?? 300,
     };
 
     this.mode = 'p2p';
@@ -161,19 +633,22 @@ export class P2PTransport {
 
     this.selfId = null;
     this.joinedAt = 0;
-    this.trysteroMod = null;
-    this.trysteroRoom = null;
-    this.sendCtrl = null;
-    this.sendGame = null;
+    this.bus = null;
     this.relayCount = 0;
 
     this.isHost = false;
     this.hostPeerId = null;
     this.welcomedByHost = false;
-    this.peers = new Map(); // peerId -> { peerId, joinedAt, hosting, inMatch, humanCount, hostId, synced, lastClaimSentAt }
+
+    // peerId -> { peerId, joinedAt, hosting, inMatch, humanCount, hostId, synced, lastSeen, lastClaimSentAt }
+    this.peers = new Map();
+    // peerId -> { pc, dc, initiator, state, pendingIce: [], startedAt, lastAttemptAt }
+    this.rtcLinks = new Map();
+
     this.pendingJoins = new Map(); // peerId -> name
-    this.joinedGuests = new Set(); // peerIds registered in engine
-    this.spectatorPeers = new Set(); // peerIds spectating
+    this.joinedGuests = new Set();
+    this.spectatorPeers = new Set();
+
     this._triedStrategies = new Set();
     this._joinRetryCount = 0;
     this._connectEpoch = 0;
@@ -184,14 +659,15 @@ export class P2PTransport {
     this.engine = null;
     this.loopTimer = null;
     this.discoveryTimer = null;
+    this.presenceTimer = null;
     this.syncTimer = null;
-    this.relayMonitorTimer = null;
     this.relayFallbackTimer = null;
     this.hostLostTimer = null;
     this.lastStepMs = 0;
     this.stepAccum = 0;
     this.lastPhase = 'lobby';
-    this.broadcastCounter = 0;
+    this.rtcBroadcastCounter = 0;
+    this.relayBroadcastCounter = 0;
     this.closed = false;
   }
 
@@ -199,7 +675,21 @@ export class P2PTransport {
     return this.isHost || Boolean(this.hostPeerId);
   }
 
+  _countDirectPeers() {
+    let n = 0;
+    for (const peerId of this.peers.keys()) {
+      if (this._hasOpenDataChannel(peerId)) n++;
+    }
+    return n;
+  }
+
+  _hasOpenDataChannel(peerId) {
+    const link = this.rtcLinks.get(peerId);
+    return Boolean(link && link.dc && link.dc.readyState === 'open');
+  }
+
   _emitStatus(patch = {}) {
+    const directPeerCount = this._countDirectPeers();
     this.onStatus({
       mode: this.soloOffline ? 'solo' : 'p2p',
       state: this._isReady() ? 'connected' : 'connecting',
@@ -210,6 +700,7 @@ export class P2PTransport {
       isHost: this.isHost,
       hostPeerId: this.hostPeerId,
       peerCount: this.peers.size,
+      directPeerCount,
       ...patch,
     });
   }
@@ -233,26 +724,6 @@ export class P2PTransport {
     };
   }
 
-  _countOpenRelays() {
-    if (!this.trysteroMod || typeof this.trysteroMod.getRelaySockets !== 'function') {
-      return 0;
-    }
-    try {
-      const sockets = this.trysteroMod.getRelaySockets();
-      if (!sockets || typeof sockets !== 'object') return 0;
-      let open = 0;
-      for (const sock of Object.values(sockets)) {
-        if (!sock) continue;
-        if (sock.readyState === 1 || sock.readyState === 'open' || sock.connected === true) {
-          open++;
-        }
-      }
-      return open;
-    } catch {
-      return 0;
-    }
-  }
-
   async connect({ roomCode, playerName = '', soloOffline = false, strategy = 'nostr' }) {
     this.leave();
     this.closed = false;
@@ -265,7 +736,7 @@ export class P2PTransport {
     this._triedStrategies = new Set();
 
     if (soloOffline) {
-      this.selfId = 'local_' + Math.random().toString(36).slice(2, 10);
+      this.selfId = 'local_' + randomId(8);
       this.roomDisplay = 'オフライン練習';
       this.roomKey = 'solo';
       this.relayCount = 0;
@@ -279,263 +750,403 @@ export class P2PTransport {
       throw new Error('合言葉を入力してください（1〜32文字）');
     }
     this.roomDisplay = norm.display;
-    this.roomKey = await hashRoomKey(norm.key);
-
-    if (this.closed || epoch !== this._connectEpoch) return;
+    this.roomKey = hashRoomKey(norm.key);
+    this.selfId = 'p_' + randomId(12);
 
     this._emitStatus({
       state: 'connecting',
-      text: `合言葉「${this.roomDisplay}」に接続中...`,
+      text: `合言葉「${this.roomDisplay}」の中継に接続中...`,
     });
 
-    await this._openSignalingRoom(this.strategy, epoch);
+    await this._openRelayBus(this.strategy, epoch);
     if (this.closed || epoch !== this._connectEpoch) return;
 
+    this._startPresenceLoop();
     this._startSyncLoop();
     this._scheduleDiscovery(this._timing.discoveryTimeoutMs);
   }
 
-  async _loadStrategyWithFallback(preferredStrategy) {
-    const order = [
-      preferredStrategy,
-      ...P2P_STRATEGIES.filter((s) => s !== preferredStrategy && !this._triedStrategies.has(s)),
-    ];
+  async _openRelayBus(targetStrategy, epoch) {
+    this._teardownBus();
+    this.strategy = normalizeStrategy(targetStrategy);
+    this._triedStrategies.add(this.strategy);
 
-    let lastErr = null;
-    for (const strat of order) {
-      if (this._triedStrategies.has(strat)) continue;
-      this._triedStrategies.add(strat);
-      try {
-        const mod = await this._loadStrategyModule(strat);
-        if (mod && typeof mod.joinRoom === 'function') {
-          this.strategy = strat;
-          return mod;
+    const onEnvelope = (env) => {
+      if (this.closed || epoch !== this._connectEpoch) return;
+      this._handleRelayEnvelope(env);
+    };
+    const onRelayCountChange = (count) => {
+      if (this.closed || epoch !== this._connectEpoch) return;
+      const prev = this.relayCount;
+      this.relayCount = count;
+      if (count > 0) {
+        clearTimeout(this.relayFallbackTimer);
+        this.relayFallbackTimer = null;
+        if (prev === 0) {
+          // Immediately announce ourselves as soon as the first relay opens!
+          this._announcePresence();
         }
-      } catch (err) {
-        lastErr = err;
       }
+      const statusText = this._isReady()
+        ? ''
+        : count > 0
+          ? `合言葉「${this.roomDisplay}」で相手を検索中...（中継 ${count}本接続）`
+          : `合言葉「${this.roomDisplay}」の中継に接続中...`;
+      this._emitStatus({
+        state: this._isReady() ? 'connected' : 'connecting',
+        text: statusText,
+        relayCount: count,
+      });
+    };
+
+    if (this._busFactory) {
+      this.bus = this._busFactory({
+        strategy: this.strategy,
+        urls: VERIFIED_RELAYS[this.strategy],
+        roomKey: this.roomKey,
+        selfId: this.selfId,
+        onEnvelope,
+        onRelayCountChange,
+      });
+    } else if (this.strategy === 'mqtt') {
+      this.bus = new MqttRelayBus({
+        urls: VERIFIED_RELAYS.mqtt,
+        roomKey: this.roomKey,
+        selfId: this.selfId,
+        onEnvelope,
+        onRelayCountChange,
+      });
+    } else {
+      this.bus = new NostrRelayBus({
+        urls: VERIFIED_RELAYS.nostr,
+        roomKey: this.roomKey,
+        selfId: this.selfId,
+        onEnvelope,
+        onRelayCountChange,
+      });
     }
-    throw lastErr || new Error('P2P通信モジュールの読み込みに失敗しました');
-  }
 
-  async _openSignalingRoom(targetStrategy, epoch) {
-    this._teardownSignaling();
+    try {
+      await this.bus.start();
+    } catch (err) {
+      // If Nostr CDN (@noble/secp256k1) fails to load, immediately fall back to zero-dep MQTT!
+      const alt = P2P_STRATEGIES.find((s) => !this._triedStrategies.has(s));
+      if (alt) {
+        return this._openRelayBus(alt, epoch);
+      }
+      throw err;
+    }
 
-    const mod = await this._loadStrategyWithFallback(targetStrategy);
     if (this.closed || epoch !== this._connectEpoch) return;
-
-    this.trysteroMod = mod;
-    this.selfId = mod.selfId;
-
-    const relayUrls = VERIFIED_RELAYS[this.strategy];
-    const roomConfig = {
-      appId: APP_ID,
-      rtcConfig: { iceServers: ICE_SERVERS },
-    };
-    if (Array.isArray(relayUrls) && relayUrls.length > 0) {
-      roomConfig.relayUrls = [...relayUrls];
-      roomConfig.relayRedundancy = relayUrls.length;
-    }
-
-    const room = mod.joinRoom(roomConfig, this.roomKey);
-    this.trysteroRoom = room;
-
-    const [sendCtrl, onCtrl] = room.makeAction('ctrl');
-    const [sendGame, onGame] = room.makeAction('game');
-    this.sendCtrl = sendCtrl;
-    this.sendGame = sendGame;
-
-    onCtrl((msg, peerId) => {
-      if (this.closed || epoch !== this._connectEpoch || !msg || typeof msg !== 'object') return;
-      this._handleCtrl(msg, peerId);
-    });
-
-    onGame((msg, peerId) => {
-      if (this.closed || epoch !== this._connectEpoch || !msg || typeof msg !== 'object') return;
-      this._handleGameMsg(msg, peerId);
-    });
-
-    room.onPeerJoin((peerId) => {
-      if (this.closed || epoch !== this._connectEpoch) return;
-      if (!this.peers.has(peerId)) {
-        this.peers.set(peerId, {
-          peerId,
-          joinedAt: Number.MAX_SAFE_INTEGER,
-          hosting: false,
-          inMatch: false,
-          humanCount: 0,
-          hostId: null,
-          synced: false,
-          lastClaimSentAt: 0,
-        });
-      }
-      this._safeSendCtrl({ kind: 'hello', meta: this._getSelfMeta() }, peerId);
-      this._emitStatus({
-        state: this._isReady() ? 'connected' : 'connecting',
-        text: this._isReady()
-          ? ''
-          : `合言葉「${this.roomDisplay}」の相手を検出！同期中...`,
-        peerCount: this.peers.size,
-      });
-    });
-
-    room.onPeerLeave((peerId) => {
-      if (this.closed || epoch !== this._connectEpoch) return;
-      this.peers.delete(peerId);
-      this.pendingJoins.delete(peerId);
-      this.joinedGuests.delete(peerId);
-      this.spectatorPeers.delete(peerId);
-
-      if (this.isHost && this.engine) {
-        this.engine.removePlayer(peerId);
-        this._broadcastLobby();
-        this._broadcastMetaUpdate();
-      } else if (peerId === this.hostPeerId) {
-        this._handleHostLost();
-      }
-      this._emitStatus({
-        state: this._isReady() ? 'connected' : 'connecting',
-        peerCount: this.peers.size,
-      });
-    });
-
-    this.relayCount = this._countOpenRelays();
-    this._startRelayMonitor(epoch);
-  }
-
-  _teardownSignaling() {
-    clearInterval(this.relayMonitorTimer);
-    this.relayMonitorTimer = null;
-    clearTimeout(this.relayFallbackTimer);
-    this.relayFallbackTimer = null;
-
-    if (this.trysteroRoom) {
-      try {
-        this.trysteroRoom.leave();
-      } catch {
-        // ignore
-      }
-      this.trysteroRoom = null;
-    }
-    this.trysteroMod = null;
-    this.sendCtrl = null;
-    this.sendGame = null;
-    this.relayCount = 0;
-  }
-
-  _startRelayMonitor(epoch) {
-    clearInterval(this.relayMonitorTimer);
-    clearTimeout(this.relayFallbackTimer);
-
-    const checkRelays = () => {
-      if (this.closed || epoch !== this._connectEpoch) return;
-      const open = this._countOpenRelays();
-      if (open !== this.relayCount) {
-        this.relayCount = open;
-        if (open > 0) {
-          clearTimeout(this.relayFallbackTimer);
-          this.relayFallbackTimer = null;
-        }
-        const statusText = this._isReady()
-          ? ''
-          : open > 0
-            ? `合言葉「${this.roomDisplay}」で相手を検索中...（中継 ${open}本接続）`
-            : `合言葉「${this.roomDisplay}」の中継サーバーに接続中...`;
-        this._emitStatus({
-          state: this._isReady() ? 'connected' : 'connecting',
-          text: statusText,
-          relayCount: open,
-        });
-      }
-    };
-
-    checkRelays();
-    this.relayMonitorTimer = setInterval(checkRelays, this._timing.relayMonitorIntervalMs);
-
-    // Only auto-fallback to another strategy if ZERO relay sockets open AND no peers joined.
-    if (this.relayCount === 0 && this._timing.relayFallbackTimeoutMs > 0) {
+    this.relayCount = this.bus.getOpenCount();
+    if (this.relayCount > 0) {
+      this._announcePresence();
+    } else if (this._timing.relayFallbackTimeoutMs > 0) {
       this.relayFallbackTimer = setTimeout(() => {
         this.relayFallbackTimer = null;
         if (this.closed || epoch !== this._connectEpoch) return;
-        const open = this._countOpenRelays();
-        this.relayCount = open;
-        if (open > 0 || this.peers.size > 0) return;
-
-        const nextStrategy = P2P_STRATEGIES.find((s) => !this._triedStrategies.has(s));
-        if (!nextStrategy) return;
-
-        // Avoid disrupting an active match if user already started playing with bots
+        if (this.relayCount > 0 || this.peers.size > 0) return;
+        const alt = P2P_STRATEGIES.find((s) => !this._triedStrategies.has(s));
+        if (!alt) return;
         const inMatch =
           this.isHost &&
           this.engine &&
           (this.engine.phase === 'countdown' || this.engine.phase === 'playing');
         if (inMatch) return;
-
-        const prevStrategy = this.strategy;
-        this._switchStrategy(nextStrategy, epoch, prevStrategy);
+        this._emitStatus({
+          text: `${this.strategy.toUpperCase()}中継に接続できないため ${alt.toUpperCase()} へ切替中...`,
+        });
+        this._openRelayBus(alt, epoch).catch(() => {});
       }, this._timing.relayFallbackTimeoutMs);
     }
   }
 
-  async _switchStrategy(nextStrategy, epoch, prevStrategy) {
-    if (this.closed || epoch !== this._connectEpoch) return;
-    const prevSelfId = this.selfId;
+  _teardownBus() {
+    clearTimeout(this.relayFallbackTimer);
+    this.relayFallbackTimer = null;
+    if (this.bus) {
+      try { this.bus.close(); } catch {}
+      this.bus = null;
+    }
+    this.relayCount = 0;
+  }
 
-    this._emitStatus({
-      state: this._isReady() ? 'connected' : 'connecting',
-      strategy: nextStrategy,
-      relayCount: 0,
-      text: `${prevStrategy.toUpperCase()}中継に接続できないため ${nextStrategy.toUpperCase()} へ切替中...`,
-    });
+  // ================= TRANSPORT DISPATCH (WEBRTC DIRECT + RELAY FALLBACK) =================
+  _sendEnvelope(channel, payload, targetPeerId = null, { preferRelay = false, maxRelays = 0 } = {}) {
+    if (this.closed || this.soloOffline) return;
 
-    if (this._isReady()) {
-      this.onMessage({
-        type: 'toast',
-        text: `中継サーバーに接続できないため ${nextStrategy.toUpperCase()} に自動切替します`,
-      });
+    // 1. Targeted send
+    if (targetPeerId) {
+      if (!preferRelay && this._hasOpenDataChannel(targetPeerId)) {
+        try {
+          this.rtcLinks.get(targetPeerId).dc.send(JSON.stringify({ ch: channel, p: payload }));
+          return;
+        } catch {
+          // fall through to relay
+        }
+      }
+      this.bus?.publish({ ch: channel, from: this.selfId, to: targetPeerId, p: payload }, { maxRelays });
+      return;
     }
 
-    try {
-      await this._openSignalingRoom(nextStrategy, epoch);
-      if (this.closed || epoch !== this._connectEpoch) return;
-
-      // If we were already hosting a solo lobby with the old selfId, re-bind host engine to the new selfId
-      if (this.isHost && this.engine && prevSelfId && this.selfId && prevSelfId !== this.selfId) {
-        this._rebindSoloHostId(prevSelfId, this.selfId);
+    // 2. Broadcast to all peers: send direct over open DataChannels, and relay only if needed
+    let needsRelay = preferRelay || this.peers.size === 0;
+    const directJson = JSON.stringify({ ch: channel, p: payload });
+    for (const peerId of this.peers.keys()) {
+      if (!preferRelay && this._hasOpenDataChannel(peerId)) {
+        try {
+          this.rtcLinks.get(peerId).dc.send(directJson);
+        } catch {
+          needsRelay = true;
+        }
+      } else {
+        needsRelay = true;
       }
-
-      this._emitStatus({
-        state: this._isReady() ? 'connected' : 'connecting',
-        strategy: this.strategy,
-        relayCount: this.relayCount,
-        text: this._isReady()
-          ? `合言葉「${this.roomDisplay}」で待機中（ホスト / ${this.strategy.toUpperCase()}）`
-          : `合言葉「${this.roomDisplay}」で相手を検索中...（${this.strategy.toUpperCase()}）`,
-      });
-    } catch {
-      // Keep current state if fallback module also fails to load
+    }
+    if (needsRelay) {
+      this.bus?.publish({ ch: channel, from: this.selfId, p: payload }, { maxRelays });
     }
   }
 
-  _rebindSoloHostId(oldId, newId) {
-    if (!this.engine) return;
-    const oldPlayer = this.engine.players.get(oldId);
-    if (!oldPlayer) return;
-    this.engine.players.delete(oldId);
-    oldPlayer.id = newId;
-    this.engine.players.set(newId, oldPlayer);
-    if (this.engine.hostId === oldId) {
-      this.engine.hostId = newId;
-    }
-    this.hostPeerId = newId;
-    this.onMessage({
-      type: 'welcome',
-      playerId: newId,
-      slot: oldPlayer.slot,
-      name: oldPlayer.name,
-      color: oldPlayer.color,
+  _sendCtrl(msg, targetPeerId = null) {
+    this._sendEnvelope('ctrl', msg, targetPeerId);
+  }
+
+  _sendGame(msg, targetPeerId = null, opts = {}) {
+    this._sendEnvelope('game', msg, targetPeerId, opts);
+  }
+
+  _announcePresence(targetPeerId = null) {
+    if (this.closed || this.soloOffline || !this.bus) return;
+    this.bus.publish({
+      ch: 'ctrl',
+      from: this.selfId,
+      ...(targetPeerId ? { to: targetPeerId } : {}),
+      p: { kind: 'hello', meta: this._getSelfMeta(), isAck: Boolean(targetPeerId) },
     });
-    this._broadcastLobby();
+  }
+
+  _handleRelayEnvelope(env) {
+    const peerId = env.from;
+    if (!peerId || peerId === this.selfId) return;
+
+    // Update liveness timestamp whenever any packet arrives from this peer
+    const isNewPeer = !this.peers.has(peerId);
+    const meta = this.peers.get(peerId);
+    if (meta) {
+      meta.lastSeen = Date.now();
+    } else if (env.ch !== 'bye') {
+      this.peers.set(peerId, {
+        peerId,
+        joinedAt: Number.MAX_SAFE_INTEGER,
+        hosting: false,
+        inMatch: false,
+        humanCount: 0,
+        hostId: null,
+        synced: false,
+        lastSeen: Date.now(),
+        lastClaimSentAt: 0,
+      });
+    }
+
+    if (env.ch === 'bye') {
+      this._handlePeerLeft(peerId);
+      return;
+    }
+
+    if (isNewPeer) {
+      // Trigger Trickle-ICE WebRTC setup in background while relay already handles lobby/matchmaking!
+      this._ensureRtcConnection(peerId);
+      this._emitStatus({
+        state: this._isReady() ? 'connected' : 'connecting',
+        text: this._isReady() ? '' : `合言葉「${this.roomDisplay}」の相手を検出！同期中...`,
+        peerCount: this.peers.size,
+      });
+    }
+
+    if (env.ch === 'rtc') {
+      this._handleRtcSignal(peerId, env.p);
+    } else if (env.ch === 'ctrl') {
+      this._handleCtrl(env.p, peerId);
+    } else if (env.ch === 'game') {
+      this._handleGameMsg(env.p, peerId);
+    }
+  }
+
+  // ================= TRUE TRICKLE-ICE WEBRTC UPGRADE =================
+  _ensureRtcConnection(peerId) {
+    if (this.closed || this.soloOffline || typeof RTCPeerConnection === 'undefined') return;
+    const existing = this.rtcLinks.get(peerId);
+    const now = Date.now();
+    if (existing) {
+      const alive =
+        existing.dc?.readyState === 'open' ||
+        (existing.pc.connectionState !== 'failed' &&
+          existing.pc.connectionState !== 'closed' &&
+          now - existing.startedAt < RTC_HANDSHAKE_TIMEOUT_MS);
+      if (alive) return;
+      if (now - existing.lastAttemptAt < RTC_RETRY_COOLDOWN_MS) return;
+      this._closeRtcLink(peerId);
+    }
+
+    // Deterministic initiator prevents offer glare: lexicographically smaller ID initiates
+    const isInitiator = String(this.selfId) < String(peerId);
+    if (!isInitiator) return;
+
+    this._createRtcPeer(peerId, true);
+  }
+
+  _createRtcPeer(peerId, isInitiator) {
+    if (typeof RTCPeerConnection === 'undefined') return null;
+    this._closeRtcLink(peerId);
+
+    let pc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    } catch {
+      return null;
+    }
+
+    const now = Date.now();
+    const link = {
+      pc,
+      dc: null,
+      initiator: isInitiator,
+      pendingIce: [],
+      startedAt: now,
+      lastAttemptAt: now,
+    };
+    this.rtcLinks.set(peerId, link);
+
+    const bindChannel = (dc) => {
+      link.dc = dc;
+      dc.addEventListener('open', () => {
+        if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+        this._emitStatus();
+      });
+      dc.addEventListener('message', (ev) => {
+        if (this.closed || typeof ev.data !== 'string') return;
+        let pkt;
+        try { pkt = JSON.parse(ev.data); } catch { return; }
+        const peerMeta = this.peers.get(peerId);
+        if (peerMeta) peerMeta.lastSeen = Date.now();
+        if (pkt.ch === 'ctrl') this._handleCtrl(pkt.p, peerId);
+        else if (pkt.ch === 'game') this._handleGameMsg(pkt.p, peerId);
+      });
+      dc.addEventListener('close', () => {
+        if (this.rtcLinks.get(peerId) === link) {
+          this._emitStatus();
+        }
+      });
+    };
+
+    pc.addEventListener('icecandidate', (ev) => {
+      if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+      if (ev.candidate) {
+        this.bus?.publish({
+          ch: 'rtc',
+          from: this.selfId,
+          to: peerId,
+          p: { kind: 'ice', candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate },
+        });
+      }
+    });
+
+    pc.addEventListener('connectionstatechange', () => {
+      if (this.rtcLinks.get(peerId) !== link) return;
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        // Relay fallback remains active seamlessly; just close failed PC
+        this._closeRtcLink(peerId);
+        this._emitStatus();
+      }
+    });
+
+    if (isInitiator) {
+      const dc = pc.createDataChannel('nk', { ordered: true });
+      bindChannel(dc);
+      pc.createOffer()
+        .then((offer) => pc.setLocalDescription(offer).then(() => offer))
+        .then((offer) => {
+          if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+          this.bus?.publish({
+            ch: 'rtc',
+            from: this.selfId,
+            to: peerId,
+            p: { kind: 'offer', sdp: { type: offer.type, sdp: offer.sdp } },
+          });
+        })
+        .catch(() => {
+          this._closeRtcLink(peerId);
+        });
+    } else {
+      pc.addEventListener('datachannel', (ev) => {
+        if (this.rtcLinks.get(peerId) !== link) return;
+        bindChannel(ev.channel);
+      });
+    }
+
+    return link;
+  }
+
+  async _handleRtcSignal(peerId, msg) {
+    if (!msg || typeof RTCPeerConnection === 'undefined') return;
+    try {
+      if (msg.kind === 'offer' && msg.sdp) {
+        const link = this._createRtcPeer(peerId, false);
+        if (!link) return;
+        await link.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        for (const c of link.pendingIce) {
+          await link.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        }
+        link.pendingIce = [];
+        const answer = await link.pc.createAnswer();
+        await link.pc.setLocalDescription(answer);
+        if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+        this.bus?.publish({
+          ch: 'rtc',
+          from: this.selfId,
+          to: peerId,
+          p: { kind: 'answer', sdp: { type: answer.type, sdp: answer.sdp } },
+        });
+      } else if (msg.kind === 'answer' && msg.sdp) {
+        const link = this.rtcLinks.get(peerId);
+        if (!link || link.pc.signalingState !== 'have-local-offer') return;
+        await link.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        for (const c of link.pendingIce) {
+          await link.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        }
+        link.pendingIce = [];
+      } else if (msg.kind === 'ice' && msg.candidate) {
+        const link = this.rtcLinks.get(peerId);
+        if (!link) return;
+        if (link.pc.remoteDescription) {
+          await link.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+        } else if (link.pendingIce.length < 40) {
+          link.pendingIce.push(msg.candidate);
+        }
+      }
+    } catch {
+      // Relay fallback continues working smoothly even if WebRTC signaling fails
+    }
+  }
+
+  _closeRtcLink(peerId) {
+    const link = this.rtcLinks.get(peerId);
+    if (!link) return;
+    this.rtcLinks.delete(peerId);
+    try { link.dc?.close(); } catch {}
+    try { link.pc?.close(); } catch {}
+  }
+
+  // ================= PRESENCE, SYNC & HOST ELECTION =================
+  _startPresenceLoop() {
+    clearInterval(this.presenceTimer);
+    if (this.soloOffline) return;
+
+    this.presenceTimer = setInterval(() => {
+      if (this.closed) return;
+      this._announcePresence();
+    }, this._timing.presenceIntervalMs);
   }
 
   _scheduleDiscovery(delayMs) {
@@ -544,20 +1155,13 @@ export class P2PTransport {
       this.discoveryTimer = null;
       if (this.closed || this.isHost || this.hostPeerId) return;
 
-      // If a peer just connected via WebRTC and hasn't finished exchanging `hello` yet,
-      // wait one brief grace period so we don't needlessly spin up a duplicate host.
       const hasUnsyncedPeers = Array.from(this.peers.values()).some((m) => !m.synced);
       if (hasUnsyncedPeers && delayMs === this._timing.discoveryTimeoutMs) {
-        for (const meta of this.peers.values()) {
-          if (!meta.synced) {
-            this._safeSendCtrl({ kind: 'hello', meta: this._getSelfMeta() }, meta.peerId);
-          }
-        }
+        this._announcePresence();
         this._scheduleDiscovery(this._timing.discoveryPeerGraceMs);
         return;
       }
 
-      // If we have synced peers, run deterministic election; otherwise host solo and stay ready to late-merge.
       const hasSyncedPeers = Array.from(this.peers.values()).some((m) => m.synced);
       if (hasSyncedPeers) {
         this._reconcileHost();
@@ -579,37 +1183,43 @@ export class P2PTransport {
     this.syncTimer = setInterval(() => {
       if (this.closed) return;
       this._syncTick++;
+      const now = Date.now();
 
-      // 1. Re-send hello to any connected peer whose metadata has not yet arrived
-      for (const meta of this.peers.values()) {
-        if (!meta.synced) {
-          this._safeSendCtrl({ kind: 'hello', meta: this._getSelfMeta() }, meta.peerId);
+      // 0. Evict stale peers that vanished without sending bye (e.g. closed browser tab)
+      for (const [peerId, meta] of Array.from(this.peers.entries())) {
+        if (!this._hasOpenDataChannel(peerId) && now - (meta.lastSeen || 0) > this._timing.peerStaleMs) {
+          this._handlePeerLeft(peerId);
         }
       }
 
-      // 2. If guest awaiting welcome from chosen host, retry joinPlayer reliably until welcomed
+      // 1. Re-send hello to unsynced peers & retry WebRTC upgrade in background if needed
+      for (const meta of this.peers.values()) {
+        if (!meta.synced) {
+          this._sendCtrl({ kind: 'hello', meta: this._getSelfMeta() }, meta.peerId);
+        }
+        if (this._syncTick % 4 === 0 && !this._hasOpenDataChannel(meta.peerId)) {
+          this._ensureRtcConnection(meta.peerId);
+        }
+      }
+
+      // 2. Guest waiting for welcome from host -> retry joinPlayer reliably
       if (!this.isHost && this.hostPeerId && !this.welcomedByHost) {
         if (!this.peers.has(this.hostPeerId)) {
           this._handleHostLost();
           return;
         }
         this._joinRetryCount++;
-        this._safeSendCtrl({ kind: 'joinPlayer', name: this.playerName }, this.hostPeerId);
-        // Periodically refresh hello too so the chosen host has our metadata and can promote/claim
+        this._sendCtrl({ kind: 'joinPlayer', name: this.playerName }, this.hostPeerId);
         if (this._joinRetryCount % 2 === 0) {
-          this._safeSendCtrl({ kind: 'hello', meta: this._getSelfMeta() }, this.hostPeerId);
+          this._sendCtrl({ kind: 'hello', meta: this._getSelfMeta() }, this.hostPeerId);
         }
       }
 
-      // 3. If host, detect any peer that still thinks another host is authoritative and assert claim
+      // 3. Host split-brain monitor & periodic lobby resync
       if (this.isHost) {
-        const now = Date.now();
         let needsReconcile = false;
         for (const meta of this.peers.values()) {
-          if (!meta.synced) continue;
-          if (meta.hosting) {
-            needsReconcile = true;
-          }
+          if (meta.synced && meta.hosting) needsReconcile = true;
         }
         if (needsReconcile) {
           this._reconcileHost();
@@ -617,14 +1227,12 @@ export class P2PTransport {
         if (this.isHost) {
           for (const meta of this.peers.values()) {
             if (!meta.synced) continue;
-            const misaligned =
-              meta.hosting || (meta.hostId && meta.hostId !== this.selfId);
+            const misaligned = meta.hosting || (meta.hostId && meta.hostId !== this.selfId);
             if (misaligned && now - (meta.lastClaimSentAt || 0) >= this._timing.hostClaimCooldownMs) {
               meta.lastClaimSentAt = now;
-              this._safeSendCtrl({ kind: 'hostClaim', meta: this._getSelfMeta() }, meta.peerId);
+              this._sendCtrl({ kind: 'hostClaim', meta: this._getSelfMeta() }, meta.peerId);
             }
           }
-          // Periodic lightweight lobby resync so no guest can ever remain stuck with stale lobby state
           if (this.engine && this.engine.phase === 'lobby' && this.peers.size > 0 && this._syncTick % 3 === 0) {
             this._broadcastLobby();
           }
@@ -633,30 +1241,25 @@ export class P2PTransport {
     }, this._timing.syncIntervalMs);
   }
 
-  _safeSendCtrl(payload, targetPeerId) {
-    if (!this.sendCtrl || this.closed) return;
-    try {
-      if (targetPeerId) {
-        this.sendCtrl(payload, targetPeerId);
-      } else {
-        this.sendCtrl(payload);
-      }
-    } catch {
-      // ignore transient RTC channel close
-    }
-  }
+  _handlePeerLeft(peerId) {
+    if (!this.peers.has(peerId)) return;
+    this.peers.delete(peerId);
+    this.pendingJoins.delete(peerId);
+    this.joinedGuests.delete(peerId);
+    this.spectatorPeers.delete(peerId);
+    this._closeRtcLink(peerId);
 
-  _safeSendGame(payload, targetPeerId) {
-    if (!this.sendGame || this.closed) return;
-    try {
-      if (targetPeerId) {
-        this.sendGame(payload, targetPeerId);
-      } else {
-        this.sendGame(payload);
-      }
-    } catch {
-      // ignore transient RTC channel close
+    if (this.isHost && this.engine) {
+      this.engine.removePlayer(peerId);
+      this._broadcastLobby();
+      this._broadcastMetaUpdate();
+    } else if (peerId === this.hostPeerId) {
+      this._handleHostLost();
     }
+    this._emitStatus({
+      state: this._isReady() ? 'connected' : 'connecting',
+      peerCount: this.peers.size,
+    });
   }
 
   _upsertPeerMeta(peerId, incomingMeta, overrides = {}) {
@@ -684,6 +1287,7 @@ export class P2PTransport {
           ? incomingMeta.hostId
           : prev.hostId ?? null,
       synced: true,
+      lastSeen: Date.now(),
       lastClaimSentAt: prev.lastClaimSentAt || 0,
       ...overrides,
     };
@@ -693,7 +1297,7 @@ export class P2PTransport {
 
   _broadcastMetaUpdate() {
     if (this.soloOffline || this.peers.size === 0) return;
-    this._safeSendCtrl({ kind: 'hello', meta: this._getSelfMeta(), isAck: true });
+    this._sendCtrl({ kind: 'hello', meta: this._getSelfMeta(), isAck: true });
   }
 
   _sendHostClaimIfAllowed(peerId) {
@@ -703,25 +1307,23 @@ export class P2PTransport {
       return;
     }
     if (meta) meta.lastClaimSentAt = now;
-    this._safeSendCtrl({ kind: 'hostClaim', meta: this._getSelfMeta() }, peerId);
+    this._sendCtrl({ kind: 'hostClaim', meta: this._getSelfMeta() }, peerId);
   }
 
   _handleCtrl(msg, peerId) {
+    if (!msg || typeof msg !== 'object') return;
     switch (msg.kind) {
       case 'hello': {
         const peerMeta = msg.meta
           ? this._upsertPeerMeta(peerId, msg.meta)
           : this.peers.get(peerId);
 
-        // Reply once so the sender also has our latest metadata
         if (!msg.isAck) {
-          this._safeSendCtrl({ kind: 'hello', meta: this._getSelfMeta(), isAck: true }, peerId);
+          this._sendCtrl({ kind: 'hello', meta: this._getSelfMeta(), isAck: true }, peerId);
         }
 
         this._reconcileHost();
 
-        // If we remain the authoritative host and this peer still thinks it (or someone else)
-        // is host, explicitly assert hostClaim so split-brain always resolves immediately.
         if (this.isHost && peerMeta) {
           const conflicting =
             peerMeta.hosting || (peerMeta.hostId && peerMeta.hostId !== this.selfId);
@@ -742,7 +1344,6 @@ export class P2PTransport {
         this._reconcileHost();
 
         if (this.isHost) {
-          // We outranked their hostClaim — tell them our authoritative state so they yield cleanly
           this._sendHostClaimIfAllowed(peerId);
         } else if (this.hostPeerId === peerId && !this.welcomedByHost) {
           this._requestJoinFromHost(peerId);
@@ -760,13 +1361,13 @@ export class P2PTransport {
             humanCount: 0,
             hostId: this.selfId,
             synced: false,
+            lastSeen: Date.now(),
             lastClaimSentAt: 0,
           });
         }
         if (!this.isHost || !this.engine) {
           this.pendingJoins.set(peerId, msg.name || '');
-          // If we already know another host, inform the sender; otherwise sync hello to finish election
-          this._safeSendCtrl({ kind: 'hello', meta: this._getSelfMeta() }, peerId);
+          this._sendCtrl({ kind: 'hello', meta: this._getSelfMeta() }, peerId);
           this._reconcileHost();
           return;
         }
@@ -775,7 +1376,7 @@ export class P2PTransport {
       }
 
       case 'ping': {
-        this._safeSendCtrl({ kind: 'pong', t: msg.t }, peerId);
+        this._sendCtrl({ kind: 'pong', t: msg.t }, peerId);
         break;
       }
 
@@ -793,10 +1394,8 @@ export class P2PTransport {
         candidates.push(meta);
       }
     }
-
     if (candidates.length <= 1) return;
 
-    // Prefer already-hosting peers if any are hosting
     const activeHosts = candidates.filter((c) => c.hosting);
     let winner;
     if (activeHosts.length > 0) {
@@ -814,7 +1413,6 @@ export class P2PTransport {
         this._becomeHost({ silent: false });
       }
     } else {
-      // Another peer is the authoritative host
       clearTimeout(this.discoveryTimer);
       this.discoveryTimer = null;
       const wasHost = this.isHost;
@@ -831,7 +1429,6 @@ export class P2PTransport {
           this.onMessage({ type: 'toast', text: '他のプレイヤーのルームに合流しました！' });
         }
         this._requestJoinFromHost(winner.peerId);
-        // Notify all peers that we yielded host / updated our hostId
         this._broadcastMetaUpdate();
         this._emitStatus({
           state: 'connected',
@@ -845,7 +1442,7 @@ export class P2PTransport {
 
   _requestJoinFromHost(hostId) {
     this._joinRetryCount = 0;
-    this._safeSendCtrl({ kind: 'joinPlayer', name: this.playerName }, hostId);
+    this._sendCtrl({ kind: 'joinPlayer', name: this.playerName }, hostId);
   }
 
   _handleHostLost() {
@@ -877,7 +1474,6 @@ export class P2PTransport {
         hostPeerId: winner.peerId,
         text: '新しいホストへ接続中...',
       });
-      // Wait briefly for new host to initialize, then request join (sync loop continues retrying if needed)
       this.hostLostTimer = setTimeout(() => {
         this.hostLostTimer = null;
         if (!this.closed && !this.isHost && this.hostPeerId === winner.peerId && !this.welcomedByHost) {
@@ -896,7 +1492,8 @@ export class P2PTransport {
     this.welcomedByHost = true;
     this.engine = new GameRoom();
     this.lastPhase = this.engine.phase;
-    this.broadcastCounter = 0;
+    this.rtcBroadcastCounter = 0;
+    this.relayBroadcastCounter = 0;
     this.joinedGuests.clear();
     this.spectatorPeers.clear();
 
@@ -913,7 +1510,6 @@ export class P2PTransport {
 
     this._startHostLoop();
 
-    // Flush any guest join requests that arrived just before host init finished
     if (this.pendingJoins.size > 0) {
       for (const [gPeerId, gName] of this.pendingJoins.entries()) {
         if (this.peers.has(gPeerId)) {
@@ -925,13 +1521,8 @@ export class P2PTransport {
 
     this._broadcastLobby();
 
-    // Announce host authority to all connected peers so they join our GameRoom
     if (!this.soloOffline) {
-      const now = Date.now();
-      for (const meta of this.peers.values()) {
-        meta.lastClaimSentAt = now;
-      }
-      this._safeSendCtrl({ kind: 'hostClaim', meta: this._getSelfMeta() });
+      this._sendCtrl({ kind: 'hostClaim', meta: this._getSelfMeta() });
     }
 
     if (!silent) {
@@ -953,7 +1544,6 @@ export class P2PTransport {
     this.engine = null;
     this.joinedGuests.clear();
     this.spectatorPeers.clear();
-    this.pendingJoins.clear();
   }
 
   _acceptGuestPeer(peerId, name) {
@@ -968,24 +1558,19 @@ export class P2PTransport {
 
     if (!player) {
       this.spectatorPeers.add(peerId);
-      this._safeSendGame(
+      this._sendGame(
         { type: 'spectator', reason: `満員（最大${MAX_PLAYERS}人）のため観戦モードです` },
         peerId
       );
-      this._safeSendGame(this.engine.getLobbyState(), peerId);
+      this._sendGame({ ...this.engine.getLobbyState(), _seq: ++this._lobbySeq }, peerId);
       if (this.engine.phase !== 'lobby') {
-        this._safeSendGame(this.engine.getSnapshot(), peerId);
+        this._sendGame(this.engine.getSnapshot(), peerId);
       }
       return;
     }
 
     this.joinedGuests.add(peerId);
-    const peerMeta = this.peers.get(peerId);
-    if (peerMeta) {
-      peerMeta.hosting = false;
-      peerMeta.hostId = this.selfId;
-    }
-    this._safeSendGame(
+    this._sendGame(
       {
         type: 'welcome',
         playerId: peerId,
@@ -996,11 +1581,12 @@ export class P2PTransport {
       peerId
     );
     this._broadcastLobby();
-    if (this.engine.phase !== 'lobby') {
-      this._safeSendGame(this.engine.getSnapshot(), peerId);
-    }
     if (isNew) {
       this._broadcastMetaUpdate();
+      this.onMessage({ type: 'toast', text: `${player.name} が参加しました！` });
+    }
+    if (this.engine.phase !== 'lobby') {
+      this._sendGame(this.engine.getSnapshot(), peerId);
     }
   }
 
@@ -1023,7 +1609,8 @@ export class P2PTransport {
         while (this.stepAccum >= stepMs && safety < 4) {
           this.stepAccum -= stepMs;
           this.engine.step();
-          this.broadcastCounter++;
+          this.rtcBroadcastCounter++;
+          this.relayBroadcastCounter++;
           stepped = true;
           safety++;
           if (this.engine.phase !== 'countdown' && this.engine.phase !== 'playing') {
@@ -1033,9 +1620,39 @@ export class P2PTransport {
         if (stepped) {
           const hasEvents = this.engine.events.length > 0;
           const phaseChanged = this.engine.phase !== this.lastPhase;
-          if (this.broadcastCounter >= 2 || hasEvents || phaseChanged) {
-            this.broadcastCounter = 0;
-            this._broadcastAll(this.engine.getSnapshot());
+          const sendRtc = this.rtcBroadcastCounter >= 2 || hasEvents || phaseChanged;
+          const sendRelay = this.relayBroadcastCounter >= RELAY_STATE_TICK_DIVISOR || hasEvents || phaseChanged;
+
+          if (sendRtc || sendRelay) {
+            const snap = this.engine.getSnapshot();
+            this.onMessage(snap);
+
+            if (!this.soloOffline && this.peers.size > 0) {
+              if (sendRtc) {
+                this.rtcBroadcastCounter = 0;
+                const directJson = JSON.stringify({ ch: 'game', p: snap });
+                for (const peerId of this.peers.keys()) {
+                  if (this._hasOpenDataChannel(peerId)) {
+                    try { this.rtcLinks.get(peerId).dc.send(directJson); } catch {}
+                  }
+                }
+              }
+              if (sendRelay) {
+                this.relayBroadcastCounter = 0;
+                // Only publish over relay if at least 1 peer lacks an open WebRTC DataChannel
+                let anyRelayedPeer = false;
+                for (const peerId of this.peers.keys()) {
+                  if (!this._hasOpenDataChannel(peerId)) {
+                    anyRelayedPeer = true;
+                    break;
+                  }
+                }
+                if (anyRelayedPeer) {
+                  // Limit high-frequency snapshots to the 2 fastest open relays to avoid rate-limiting
+                  this.bus?.publish({ ch: 'game', from: this.selfId, p: snap }, { maxRelays: 2 });
+                }
+              }
+            }
           }
           if (phaseChanged) {
             this._broadcastMetaUpdate();
@@ -1055,22 +1672,22 @@ export class P2PTransport {
   _broadcastAll(obj) {
     this.onMessage(obj);
     if (!this.soloOffline && this.peers.size > 0) {
-      this._safeSendGame(obj);
+      this._sendGame(obj);
     }
   }
 
   _broadcastLobby() {
     if (!this.engine) return;
-    const lobby = this.engine.getLobbyState();
-    this.onMessage(lobby);
+    const state = this.engine.getLobbyState();
+    this.onMessage(state);
     if (!this.soloOffline && this.peers.size > 0) {
-      this._safeSendGame({ ...lobby, _seq: ++this._lobbySeq });
+      this._sendGame({ ...state, _seq: ++this._lobbySeq });
     }
   }
 
   _handleGameMsg(msg, peerId) {
+    if (!msg || typeof msg !== 'object') return;
     if (this.isHost) {
-      // Guest -> Host command
       this._processHostCommand(peerId, msg);
     } else if (peerId === this.hostPeerId) {
       if (msg.type === 'welcome' || msg.type === 'spectator') {
@@ -1080,11 +1697,11 @@ export class P2PTransport {
       if (msg.type === 'lobby' && typeof msg._seq === 'number') {
         if (msg._seq < this._lastHostLobbySeq) return;
         this._lastHostLobbySeq = msg._seq;
-        const { _seq, ...cleanLobby } = msg;
-        this.onMessage(cleanLobby);
+        const clean = { ...msg };
+        delete clean._seq;
+        this.onMessage(clean);
         return;
       }
-      // Host -> Guest state / lobby / welcome / toast
       this.onMessage(msg);
     }
   }
@@ -1151,7 +1768,7 @@ export class P2PTransport {
     if (pid === this.selfId) {
       this.onMessage(obj);
     } else {
-      this._safeSendGame(obj, pid);
+      this._sendGame(obj, pid);
     }
   }
 
@@ -1164,26 +1781,36 @@ export class P2PTransport {
       if (this.isHost) {
         this.onMessage({ type: 'pong', t: msg.t, isHostSelf: true });
       } else if (this.hostPeerId) {
-        this._safeSendCtrl({ kind: 'ping', t: msg.t }, this.hostPeerId);
+        this._sendCtrl({ kind: 'ping', t: msg.t }, this.hostPeerId);
       }
       return;
     }
     if (this.isHost) {
       this._processHostCommand(this.selfId, msg);
     } else if (this.hostPeerId) {
-      this._safeSendGame(msg, this.hostPeerId);
+      // Guest input over relay fallback uses top 2 relays when DataChannel isn't open
+      const opts = msg.type === 'input' ? { maxRelays: 2 } : {};
+      this._sendGame(msg, this.hostPeerId, opts);
     }
   }
 
   leave() {
+    if (!this.closed && !this.soloOffline && this.bus && this.selfId) {
+      try {
+        this.bus.publish({ ch: 'bye', from: this.selfId });
+      } catch {}
+    }
     this.closed = true;
     this._connectEpoch++;
     clearTimeout(this.discoveryTimer);
     this.discoveryTimer = null;
+    clearInterval(this.presenceTimer);
+    this.presenceTimer = null;
     clearInterval(this.syncTimer);
     this.syncTimer = null;
     clearTimeout(this.hostLostTimer);
     this.hostLostTimer = null;
+
     this.welcomedByHost = false;
     this._joinRetryCount = 0;
     this._lobbySeq = 0;
@@ -1191,8 +1818,13 @@ export class P2PTransport {
     this._syncTick = 0;
     this.pendingJoins.clear();
     this._stopHosting();
-    this._teardownSignaling();
+
+    for (const peerId of Array.from(this.rtcLinks.keys())) {
+      this._closeRtcLink(peerId);
+    }
+    this._teardownBus();
     this.hostPeerId = null;
     this.peers.clear();
+    this._triedStrategies.clear();
   }
 }

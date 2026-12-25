@@ -512,16 +512,23 @@ function updateP2PStatusPill(p2pStatus = null) {
   }
   const relayCount = p2pStatus?.relayCount ?? p2p?.relayCount ?? 0;
   const peerCount = p2pStatus?.peerCount ?? p2p?.peers?.size ?? 0;
+  const directPeerCount = p2pStatus?.directPeerCount ?? p2p?._countDirectPeers?.() ?? 0;
   p2pStatusPill.classList.remove('hidden');
   if (p2pStatus?.state === 'error') {
     p2pStatusPill.className = 'status-pill err';
     p2pStatusPill.textContent = '✕ 中継エラー';
-  } else if (relayCount === 0 && peerCount === 0) {
-    p2pStatusPill.className = 'status-pill warn';
-    p2pStatusPill.textContent = '⏳ 中継接続中...';
   } else if (peerCount > 0) {
     p2pStatusPill.className = 'status-pill ok';
-    p2pStatusPill.textContent = `● 接続済 (相手${peerCount}人 / 中継${relayCount})`;
+    if (directPeerCount >= peerCount) {
+      p2pStatusPill.textContent = `● P2P直結 (相手${peerCount}人)`;
+    } else if (directPeerCount > 0) {
+      p2pStatusPill.textContent = `● 接続済 (P2P:${directPeerCount} / 中継:${peerCount - directPeerCount})`;
+    } else {
+      p2pStatusPill.textContent = `● 中継接続 (相手${peerCount}人)`;
+    }
+  } else if (relayCount === 0) {
+    p2pStatusPill.className = 'status-pill warn';
+    p2pStatusPill.textContent = '⏳ 中継接続中...';
   } else {
     p2pStatusPill.className = 'status-pill ok';
     p2pStatusPill.textContent = `● 中継${relayCount}本OK・相手待ち`;
@@ -2221,7 +2228,7 @@ async function bootstrap() {
   const urlRoom = (params.get('room') || '').trim();
   const urlRelay = params.get('relay');
   const urlMode = params.get('mode');
-  if (urlRelay === 'mqtt' || urlRelay === 'nostr' || urlRelay === 'torrent') {
+  if (urlRelay === 'mqtt' || urlRelay === 'nostr') {
     preferredRelay = urlRelay;
   }
 
