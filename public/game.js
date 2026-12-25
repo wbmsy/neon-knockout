@@ -150,6 +150,9 @@ let rotatePromptDismissed = false;
 let toastTimer = null;
 let bannerTimer = null;
 let pingMs = null;
+let lastStateReceivedAt = 0;
+let lastHudTimerStr = '';
+let lastHudPlayersSig = '';
 
 // Viewport mapping (updated on resize)
 const view = { width: 1, height: 1, scale: 1, offsetX: 0, offsetY: 0 };
@@ -318,6 +321,7 @@ function handleIncomingMessage(msg) {
 
   if (msg.type === 'state') {
     gameState = msg;
+    lastStateReceivedAt = performance.now();
     if (msg.phase !== currentPhase) {
       switchPhase(msg.phase);
     }
@@ -347,6 +351,8 @@ function disconnectAll() {
   myReady = false;
   lobbyState = null;
   gameState = null;
+  lastHudTimerStr = '';
+  lastHudPlayersSig = '';
   smoothPlayers.clear();
   lastInputSent = '';
 }
@@ -861,31 +867,43 @@ function updateHud() {
   const secs = Math.floor(gameState.matchTime || 0);
   const mm = String(Math.floor(secs / 60)).padStart(2, '0');
   const ss = String(secs % 60).padStart(2, '0');
-  hudTimerEl.textContent = gameState.suddenDeath ? `🔥 ${mm}:${ss}` : `${mm}:${ss}`;
+  const timerStr = gameState.suddenDeath ? `🔥 ${mm}:${ss}` : `${mm}:${ss}`;
+  if (timerStr !== lastHudTimerStr) {
+    lastHudTimerStr = timerStr;
+    hudTimerEl.textContent = timerStr;
+  }
 
   const maxStocks = (lobbyState && lobbyState.stocks) || 3;
-  hudPlayersEl.classList.toggle('compact', gameState.players.length > 4);
-  hudPlayersEl.innerHTML = gameState.players.map((p) => {
-    const pips = [];
-    for (let i = 0; i < Math.max(maxStocks, p.stocks); i++) {
-      pips.push(`<span class="stock-pip ${i < p.stocks ? '' : 'lost'}" style="background:${p.color.primary};color:${p.color.primary}"></span>`);
-    }
-    const buffs = (p.overdrive ? '⚡' : '') + (p.shield ? '🛡️' : '') + (p.bomb ? '💣' : '');
-    const deadClass = p.stocks <= 0 ? ' dead' : '';
-    const meClass = p.id === myId ? ' me' : '';
-    return `
-      <div class="hud-card${meClass}${deadClass}" style="border-color:${p.color.primary}88">
-        <div class="hud-card-top">
-          <span class="hud-name" style="color:${p.color.primary}">${escapeHtml(p.name)}</span>
-          <span class="hud-buffs">${buffs}</span>
+  // Only rebuild HUD DOM when player scores/stocks/buffs actually change (avoids 30Hz DOM thrashing!)
+  let sig = `${maxStocks}|${myId}|${gameState.players.length}`;
+  for (const p of gameState.players) {
+    sig += `|${p.id}:${p.dmg}:${p.stocks}:${p.overdrive ? 1 : 0}${p.shield ? 1 : 0}${p.bomb ? 1 : 0}:${p.name}`;
+  }
+  if (sig !== lastHudPlayersSig) {
+    lastHudPlayersSig = sig;
+    hudPlayersEl.classList.toggle('compact', gameState.players.length > 4);
+    hudPlayersEl.innerHTML = gameState.players.map((p) => {
+      const pips = [];
+      for (let i = 0; i < Math.max(maxStocks, p.stocks); i++) {
+        pips.push(`<span class="stock-pip ${i < p.stocks ? '' : 'lost'}" style="background:${p.color.primary};color:${p.color.primary}"></span>`);
+      }
+      const buffs = (p.overdrive ? '⚡' : '') + (p.shield ? '🛡️' : '') + (p.bomb ? '💣' : '');
+      const deadClass = p.stocks <= 0 ? ' dead' : '';
+      const meClass = p.id === myId ? ' me' : '';
+      return `
+        <div class="hud-card${meClass}${deadClass}" style="border-color:${p.color.primary}88">
+          <div class="hud-card-top">
+            <span class="hud-name" style="color:${p.color.primary}">${escapeHtml(p.name)}</span>
+            <span class="hud-buffs">${buffs}</span>
+          </div>
+          <div class="hud-card-mid">
+            <span class="hud-dmg" style="color:${damageColor(p.dmg)}">${p.dmg}%</span>
+            <div class="hud-stocks">${pips.join('')}</div>
+          </div>
         </div>
-        <div class="hud-card-mid">
-          <span class="hud-dmg" style="color:${damageColor(p.dmg)}">${p.dmg}%</span>
-          <div class="hud-stocks">${pips.join('')}</div>
-        </div>
-      </div>
-    `;
-  }).join('');
+      `;
+    }).join('');
+  }
 
   // Update mobile touch button visual indicators
   const me = gameState.players.find((p) => p.id === myId);
@@ -1871,6 +1889,11 @@ function drawProjectiles(time) {
 function drawPlayers(time, dt) {
   if (!gameState) return;
 
+  // Smooth dead-reckoning between network snapshots (keeps 15Hz relay & 30Hz P2P silky at 60fps)
+  const sinceSnap = isHost()
+    ? 0
+    : Math.min(0.085, Math.max(0, (performance.now() - lastStateReceivedAt) / 1000));
+
   for (const p of gameState.players) {
     let sp = smoothPlayers.get(p.id);
     if (!sp) {
@@ -1878,18 +1901,21 @@ function drawPlayers(time, dt) {
       smoothPlayers.set(p.id, sp);
     }
 
+    const targetX = p.x + (p.vx || 0) * sinceSnap;
+    const targetY = p.y + (p.vy || 0) * sinceSnap;
+
     // Snap on respawn or large jump
-    const dist = Math.hypot(p.x - sp.x, p.y - sp.y);
+    const dist = Math.hypot(targetX - sp.x, targetY - sp.y);
     if (!sp.wasAlive && p.alive || dist > 220) {
-      sp.x = p.x;
-      sp.y = p.y;
+      sp.x = targetX;
+      sp.y = targetY;
       sp.a = p.a;
       sp.trail = [];
     } else {
-      const factor = Math.min(1, dt * 26);
-      sp.x += (p.x - sp.x) * factor;
-      sp.y += (p.y - sp.y) * factor;
-      sp.a = lerpAngle(sp.a, p.a, Math.min(1, dt * 28));
+      const factor = Math.min(1, dt * 24);
+      sp.x += (targetX - sp.x) * factor;
+      sp.y += (targetY - sp.y) * factor;
+      sp.a = lerpAngle(sp.a, p.a, Math.min(1, dt * 26));
     }
     sp.wasAlive = p.alive;
 

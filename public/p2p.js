@@ -22,9 +22,9 @@ export const VERIFIED_RELAYS = {
   ],
 };
 
-// Keep STUN server list minimal (2 fast global endpoints) so Trickle ICE gathers fast
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
@@ -37,11 +37,13 @@ const DISCOVERY_PEER_GRACE_MS = 1000;
 const PRESENCE_INTERVAL_MS = 2800;
 const SYNC_INTERVAL_MS = 900;
 const PEER_STALE_MS = 11500;
-const RTC_HANDSHAKE_TIMEOUT_MS = 14000;
-const RTC_RETRY_COOLDOWN_MS = 12000;
+const RTC_HANDSHAKE_TIMEOUT_MS = 8000;
+const RTC_RETRY_COOLDOWN_MS = 6000;
+const RTC_MAX_RETRIES = 3;
 const RELAY_FALLBACK_TIMEOUT_MS = 4500;
 const HOST_CLAIM_COOLDOWN_MS = 700;
 const RELAY_STATE_TICK_DIVISOR = 4; // 60Hz / 4 = 15Hz over relay fallback (vs 30Hz over direct WebRTC)
+const RELAY_INPUT_MIN_INTERVAL_MS = 65; // Cap continuous stick relay input to ~15Hz (buttons always instant)
 
 const RANDOM_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const PEER_ID_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
@@ -642,8 +644,18 @@ export class P2PTransport {
 
     // peerId -> { peerId, joinedAt, hosting, inMatch, humanCount, hostId, synced, lastSeen, lastClaimSentAt }
     this.peers = new Map();
-    // peerId -> { pc, dc, initiator, state, pendingIce: [], startedAt, lastAttemptAt }
+    // peerId -> { pc, dcCtrl, dcRt, initiator, pendingIce: [], startedAt, lastAttemptAt, retries }
     this.rtcLinks = new Map();
+    // peerId -> candidate[] buffered when ICE arrives BEFORE offer
+    this.earlyIceByPeer = new Map();
+    // peerId -> { count, lastAttemptAt }
+    this.rtcAttempts = new Map();
+
+    // Relay-mode guest input throttle state (buttons always sent immediately; stick throttled to ~15Hz)
+    this._lastRelayInputAt = 0;
+    this._lastRelayButtons = '';
+    this._pendingRelayInput = null;
+    this._relayInputTimer = null;
 
     this.pendingJoins = new Map(); // peerId -> name
     this.joinedGuests = new Set();
@@ -685,7 +697,22 @@ export class P2PTransport {
 
   _hasOpenDataChannel(peerId) {
     const link = this.rtcLinks.get(peerId);
-    return Boolean(link && link.dc && link.dc.readyState === 'open');
+    return Boolean(link && link.dcCtrl && link.dcCtrl.readyState === 'open');
+  }
+
+  _sendOnDataChannel(peerId, json, { unreliable = false } = {}) {
+    const link = this.rtcLinks.get(peerId);
+    if (!link) return false;
+    const ch = unreliable && link.dcRt && link.dcRt.readyState === 'open'
+      ? link.dcRt
+      : link.dcCtrl;
+    if (!ch || ch.readyState !== 'open') return false;
+    try {
+      ch.send(json);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   _emitStatus(patch = {}) {
@@ -872,17 +899,14 @@ export class P2PTransport {
   }
 
   // ================= TRANSPORT DISPATCH (WEBRTC DIRECT + RELAY FALLBACK) =================
-  _sendEnvelope(channel, payload, targetPeerId = null, { preferRelay = false, maxRelays = 0 } = {}) {
+  _sendEnvelope(channel, payload, targetPeerId = null, { preferRelay = false, maxRelays = 0, unreliable = false } = {}) {
     if (this.closed || this.soloOffline) return;
 
     // 1. Targeted send
     if (targetPeerId) {
       if (!preferRelay && this._hasOpenDataChannel(targetPeerId)) {
-        try {
-          this.rtcLinks.get(targetPeerId).dc.send(JSON.stringify({ ch: channel, p: payload }));
+        if (this._sendOnDataChannel(targetPeerId, JSON.stringify({ ch: channel, p: payload }), { unreliable })) {
           return;
-        } catch {
-          // fall through to relay
         }
       }
       this.bus?.publish({ ch: channel, from: this.selfId, to: targetPeerId, p: payload }, { maxRelays });
@@ -894,9 +918,7 @@ export class P2PTransport {
     const directJson = JSON.stringify({ ch: channel, p: payload });
     for (const peerId of this.peers.keys()) {
       if (!preferRelay && this._hasOpenDataChannel(peerId)) {
-        try {
-          this.rtcLinks.get(peerId).dc.send(directJson);
-        } catch {
+        if (!this._sendOnDataChannel(peerId, directJson, { unreliable })) {
           needsRelay = true;
         }
       } else {
@@ -955,8 +977,6 @@ export class P2PTransport {
     }
 
     if (isNewPeer) {
-      // Trigger Trickle-ICE WebRTC setup in background while relay already handles lobby/matchmaking!
-      this._ensureRtcConnection(peerId);
       this._emitStatus({
         state: this._isReady() ? 'connected' : 'connecting',
         text: this._isReady() ? '' : `合言葉「${this.roomDisplay}」の相手を検出！同期中...`,
@@ -968,6 +988,10 @@ export class P2PTransport {
       this._handleRtcSignal(peerId, env.p);
     } else if (env.ch === 'ctrl') {
       this._handleCtrl(env.p, peerId);
+      // Initiate Trickle-ICE WebRTC once we've exchanged at least one ctrl packet (peer is definitely subscribed!)
+      if (this.peers.get(peerId)?.synced && !this._hasOpenDataChannel(peerId)) {
+        this._ensureRtcConnection(peerId);
+      }
     } else if (env.ch === 'game') {
       this._handleGameMsg(env.p, peerId);
     }
@@ -979,19 +1003,27 @@ export class P2PTransport {
     const existing = this.rtcLinks.get(peerId);
     const now = Date.now();
     if (existing) {
-      const alive =
-        existing.dc?.readyState === 'open' ||
-        (existing.pc.connectionState !== 'failed' &&
-          existing.pc.connectionState !== 'closed' &&
-          now - existing.startedAt < RTC_HANDSHAKE_TIMEOUT_MS);
-      if (alive) return;
-      if (now - existing.lastAttemptAt < RTC_RETRY_COOLDOWN_MS) return;
+      const open = existing.dcCtrl?.readyState === 'open';
+      const failed =
+        existing.pc.connectionState === 'failed' ||
+        existing.pc.connectionState === 'closed' ||
+        existing.pc.iceConnectionState === 'failed' ||
+        existing.pc.iceConnectionState === 'closed';
+      if (open) return;
+      if (!failed && now - existing.startedAt < RTC_HANDSHAKE_TIMEOUT_MS) return;
       this._closeRtcLink(peerId);
     }
 
     // Deterministic initiator prevents offer glare: lexicographically smaller ID initiates
     const isInitiator = String(this.selfId) < String(peerId);
     if (!isInitiator) return;
+
+    const attempt = this.rtcAttempts.get(peerId) || { count: 0, lastAttemptAt: 0 };
+    if (attempt.count >= RTC_MAX_RETRIES) return;
+    if (attempt.lastAttemptAt && now - attempt.lastAttemptAt < RTC_RETRY_COOLDOWN_MS) return;
+    attempt.count++;
+    attempt.lastAttemptAt = now;
+    this.rtcAttempts.set(peerId, attempt);
 
     this._createRtcPeer(peerId, true);
   }
@@ -1002,26 +1034,38 @@ export class P2PTransport {
 
     let pc;
     try {
-      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 2 });
     } catch {
-      return null;
+      try {
+        pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      } catch {
+        return null;
+      }
     }
 
     const now = Date.now();
     const link = {
       pc,
-      dc: null,
+      dcCtrl: null,
+      dcRt: null,
       initiator: isInitiator,
       pendingIce: [],
+      outboundIceBuffer: [],
+      offerSent: !isInitiator,
       startedAt: now,
       lastAttemptAt: now,
     };
     this.rtcLinks.set(peerId, link);
 
     const bindChannel = (dc) => {
-      link.dc = dc;
+      if (dc.label === 'nk-rt') {
+        link.dcRt = dc;
+      } else {
+        link.dcCtrl = dc;
+      }
       dc.addEventListener('open', () => {
         if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+        this.rtcAttempts.delete(peerId);
         this._emitStatus();
       });
       dc.addEventListener('message', (ev) => {
@@ -1040,40 +1084,64 @@ export class P2PTransport {
       });
     };
 
+    const sendIceCandidate = (cand) => {
+      this.bus?.publish({
+        ch: 'rtc',
+        from: this.selfId,
+        to: peerId,
+        p: { kind: 'ice', candidate: cand },
+      });
+    };
+
     pc.addEventListener('icecandidate', (ev) => {
       if (this.closed || this.rtcLinks.get(peerId) !== link) return;
-      if (ev.candidate) {
-        this.bus?.publish({
-          ch: 'rtc',
-          from: this.selfId,
-          to: peerId,
-          p: { kind: 'ice', candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate },
-        });
+      if (!ev.candidate) return;
+      const cand = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+      // Buffer ICE until our SDP offer/answer has been published so remote never sees ICE before SDP
+      if (!link.offerSent) {
+        if (link.outboundIceBuffer.length < 40) link.outboundIceBuffer.push(cand);
+        return;
       }
+      sendIceCandidate(cand);
     });
 
-    pc.addEventListener('connectionstatechange', () => {
+    const onStateChange = () => {
       if (this.rtcLinks.get(peerId) !== link) return;
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        // Relay fallback remains active seamlessly; just close failed PC
+      const failed =
+        pc.connectionState === 'failed' ||
+        pc.connectionState === 'closed' ||
+        pc.iceConnectionState === 'failed' ||
+        pc.iceConnectionState === 'closed';
+      if (failed) {
         this._closeRtcLink(peerId);
         this._emitStatus();
       }
-    });
+    };
+    pc.addEventListener('connectionstatechange', onStateChange);
+    pc.addEventListener('iceconnectionstatechange', onStateChange);
 
     if (isInitiator) {
-      const dc = pc.createDataChannel('nk', { ordered: true });
-      bindChannel(dc);
+      // Two DataChannels: reliable ordered control + UDP-like zero-retransmit realtime channel
+      bindChannel(pc.createDataChannel('nk-ctrl', { ordered: true }));
+      bindChannel(pc.createDataChannel('nk-rt', { ordered: false, maxRetransmits: 0 }));
+
       pc.createOffer()
         .then((offer) => pc.setLocalDescription(offer).then(() => offer))
-        .then((offer) => {
+        .then(async (offer) => {
           if (this.closed || this.rtcLinks.get(peerId) !== link) return;
-          this.bus?.publish({
+          await this.bus?.publish({
             ch: 'rtc',
             from: this.selfId,
             to: peerId,
             p: { kind: 'offer', sdp: { type: offer.type, sdp: offer.sdp } },
           });
+          if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+          link.offerSent = true;
+          // Flush any ICE candidates gathered while offer was being published
+          for (const cand of link.outboundIceBuffer) {
+            sendIceCandidate(cand);
+          }
+          link.outboundIceBuffer = [];
         })
         .catch(() => {
           this._closeRtcLink(peerId);
@@ -1094,31 +1162,69 @@ export class P2PTransport {
       if (msg.kind === 'offer' && msg.sdp) {
         const link = this._createRtcPeer(peerId, false);
         if (!link) return;
+        link.offerSent = false; // Hold responder ICE until answer is published
         await link.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+
+        // Flush any ICE candidates that arrived BEFORE this offer!
+        const early = this.earlyIceByPeer.get(peerId);
+        if (early && early.length > 0) {
+          this.earlyIceByPeer.delete(peerId);
+          for (const c of early) {
+            await link.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+          }
+        }
         for (const c of link.pendingIce) {
           await link.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
         }
         link.pendingIce = [];
+
         const answer = await link.pc.createAnswer();
         await link.pc.setLocalDescription(answer);
         if (this.closed || this.rtcLinks.get(peerId) !== link) return;
-        this.bus?.publish({
+        await this.bus?.publish({
           ch: 'rtc',
           from: this.selfId,
           to: peerId,
           p: { kind: 'answer', sdp: { type: answer.type, sdp: answer.sdp } },
         });
+        if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+        link.offerSent = true;
+        for (const cand of link.outboundIceBuffer) {
+          this.bus?.publish({
+            ch: 'rtc',
+            from: this.selfId,
+            to: peerId,
+            p: { kind: 'ice', candidate: cand },
+          });
+        }
+        link.outboundIceBuffer = [];
       } else if (msg.kind === 'answer' && msg.sdp) {
         const link = this.rtcLinks.get(peerId);
         if (!link || link.pc.signalingState !== 'have-local-offer') return;
         await link.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        const early = this.earlyIceByPeer.get(peerId);
+        if (early && early.length > 0) {
+          this.earlyIceByPeer.delete(peerId);
+          for (const c of early) {
+            await link.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+          }
+        }
         for (const c of link.pendingIce) {
           await link.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
         }
         link.pendingIce = [];
       } else if (msg.kind === 'ice' && msg.candidate) {
         const link = this.rtcLinks.get(peerId);
-        if (!link) return;
+        if (!link) {
+          // Buffer early ICE candidates instead of dropping them!
+          let list = this.earlyIceByPeer.get(peerId);
+          if (!list) {
+            list = [];
+            this.earlyIceByPeer.set(peerId, list);
+          }
+          if (list.length < 40) list.push(msg.candidate);
+          return;
+        }
         if (link.pc.remoteDescription) {
           await link.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
         } else if (link.pendingIce.length < 40) {
@@ -1134,7 +1240,8 @@ export class P2PTransport {
     const link = this.rtcLinks.get(peerId);
     if (!link) return;
     this.rtcLinks.delete(peerId);
-    try { link.dc?.close(); } catch {}
+    try { link.dcCtrl?.close(); } catch {}
+    try { link.dcRt?.close(); } catch {}
     try { link.pc?.close(); } catch {}
   }
 
@@ -1247,6 +1354,8 @@ export class P2PTransport {
     this.pendingJoins.delete(peerId);
     this.joinedGuests.delete(peerId);
     this.spectatorPeers.delete(peerId);
+    this.earlyIceByPeer.delete(peerId);
+    this.rtcAttempts.delete(peerId);
     this._closeRtcLink(peerId);
 
     if (this.isHost && this.engine) {
@@ -1631,15 +1740,17 @@ export class P2PTransport {
               if (sendRtc) {
                 this.rtcBroadcastCounter = 0;
                 const directJson = JSON.stringify({ ch: 'game', p: snap });
+                // Snapshots with combat events or phase transitions go on reliable nk-ctrl;
+                // regular movement snapshots go on UDP-like zero-latency nk-rt!
+                const unreliable = !hasEvents && !phaseChanged;
                 for (const peerId of this.peers.keys()) {
                   if (this._hasOpenDataChannel(peerId)) {
-                    try { this.rtcLinks.get(peerId).dc.send(directJson); } catch {}
+                    this._sendOnDataChannel(peerId, directJson, { unreliable });
                   }
                 }
               }
               if (sendRelay) {
                 this.relayBroadcastCounter = 0;
-                // Only publish over relay if at least 1 peer lacks an open WebRTC DataChannel
                 let anyRelayedPeer = false;
                 for (const peerId of this.peers.keys()) {
                   if (!this._hasOpenDataChannel(peerId)) {
@@ -1648,8 +1759,11 @@ export class P2PTransport {
                   }
                 }
                 if (anyRelayedPeer) {
-                  // Limit high-frequency snapshots to the 2 fastest open relays to avoid rate-limiting
-                  this.bus?.publish({ ch: 'game', from: this.selfId, p: snap }, { maxRelays: 2 });
+                  // Use 1 fastest open relay for routine snapshots (2 for events/phase changes) to prevent relay throttling
+                  this.bus?.publish(
+                    { ch: 'game', from: this.selfId, p: snap },
+                    { maxRelays: hasEvents || phaseChanged ? 2 : 1 }
+                  );
                 }
               }
             }
@@ -1788,9 +1902,45 @@ export class P2PTransport {
     if (this.isHost) {
       this._processHostCommand(this.selfId, msg);
     } else if (this.hostPeerId) {
-      // Guest input over relay fallback uses top 2 relays when DataChannel isn't open
-      const opts = msg.type === 'input' ? { maxRelays: 2 } : {};
-      this._sendGame(msg, this.hostPeerId, opts);
+      if (msg.type === 'input') {
+        // Direct WebRTC: send immediately on UDP-like unreliable channel (zero HoL blocking!)
+        if (this._hasOpenDataChannel(this.hostPeerId)) {
+          this._sendGame(msg, this.hostPeerId, { unreliable: true });
+          return;
+        }
+        // Relay fallback: send button press/release IMMEDIATELY, throttle stick movement to ~15Hz
+        // so smartphones don't burn CPU doing 60 Schnorr signatures/sec or hit relay rate-limits!
+        const btnSig = `${msg.atk ? 1 : 0}${msg.dash ? 1 : 0}${msg.guard ? 1 : 0}`;
+        const now = performance.now();
+        const buttonChanged = btnSig !== this._lastRelayButtons;
+        const stoppedMoving = msg.mx === 0 && msg.my === 0;
+        const elapsed = now - this._lastRelayInputAt;
+
+        if (buttonChanged || stoppedMoving || elapsed >= RELAY_INPUT_MIN_INTERVAL_MS) {
+          clearTimeout(this._relayInputTimer);
+          this._relayInputTimer = null;
+          this._pendingRelayInput = null;
+          this._lastRelayInputAt = now;
+          this._lastRelayButtons = btnSig;
+          this._sendGame(msg, this.hostPeerId, { maxRelays: 1 });
+        } else {
+          this._pendingRelayInput = msg;
+          if (!this._relayInputTimer) {
+            const wait = Math.max(8, RELAY_INPUT_MIN_INTERVAL_MS - elapsed);
+            this._relayInputTimer = setTimeout(() => {
+              this._relayInputTimer = null;
+              if (this.closed || !this._pendingRelayInput || !this.hostPeerId) return;
+              const pending = this._pendingRelayInput;
+              this._pendingRelayInput = null;
+              this._lastRelayInputAt = performance.now();
+              this._lastRelayButtons = `${pending.atk ? 1 : 0}${pending.dash ? 1 : 0}${pending.guard ? 1 : 0}`;
+              this._sendGame(pending, this.hostPeerId, { maxRelays: 1 });
+            }, wait);
+          }
+        }
+        return;
+      }
+      this._sendGame(msg, this.hostPeerId);
     }
   }
 
@@ -1810,6 +1960,11 @@ export class P2PTransport {
     this.syncTimer = null;
     clearTimeout(this.hostLostTimer);
     this.hostLostTimer = null;
+    clearTimeout(this._relayInputTimer);
+    this._relayInputTimer = null;
+    this._pendingRelayInput = null;
+    this._lastRelayButtons = '';
+    this._lastRelayInputAt = 0;
 
     this.welcomedByHost = false;
     this._joinRetryCount = 0;
@@ -1817,6 +1972,8 @@ export class P2PTransport {
     this._lastHostLobbySeq = 0;
     this._syncTick = 0;
     this.pendingJoins.clear();
+    this.earlyIceByPeer.clear();
+    this.rtcAttempts.clear();
     this._stopHosting();
 
     for (const peerId of Array.from(this.rtcLinks.keys())) {

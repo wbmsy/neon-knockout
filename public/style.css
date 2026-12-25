@@ -254,6 +254,14 @@ html, body {
   box-shadow: 0 0 10px rgba(0, 240, 255, 0.35);
 }
 
+@media (pointer: coarse) {
+  .hud-card,
+  .act-btn {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
 /* Reduce Screen Flicker / Low-Flash Mode */
 html.reduce-flicker #banner,
 html.reduce-flicker .kill-item,
