@@ -305,6 +305,14 @@ function handleIncomingMessage(msg) {
     return;
   }
 
+  if (msg.type === 'roomClosed') {
+    const reason = msg.reason || 'ホストが退出したためルームが閉じられました';
+    leaveRoomToEntry();
+    setEntryStatus(reason, true);
+    showToast(reason);
+    return;
+  }
+
   if (msg.type === 'toast') {
     showToast(msg.text);
     return;
@@ -666,6 +674,14 @@ btnCopyCode.addEventListener('click', async () => {
 btnLeaveRoom.addEventListener('click', () => {
   sound.unlock();
   leaveRoomToEntry();
+});
+
+// Notify peers immediately if the host closes the browser tab or app
+window.addEventListener('pagehide', () => {
+  if (p2p) p2p.leave();
+});
+window.addEventListener('beforeunload', () => {
+  if (p2p) p2p.leave();
 });
 
 // ================= PHASE & UI MANAGEMENT =================

@@ -372,9 +372,27 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     session.clients.delete(ws);
     const pid = session.playerIdByClient.get(ws);
+    const wasHost = Boolean(pid && pid === room.hostId);
     if (pid) {
       session.playerIdByClient.delete(ws);
       room.removePlayer(pid);
+    }
+
+    if (wasHost && session.clients.size > 0) {
+      broadcastToRoom(session, {
+        type: 'roomClosed',
+        reason: 'ホストが退出したためルームが閉じられました',
+      });
+      for (const client of Array.from(session.clients)) {
+        session.clients.delete(client);
+        session.playerIdByClient.delete(client);
+        try { client.close(); } catch {}
+      }
+      rooms.delete(session.key);
+      return;
+    }
+
+    if (pid && session.clients.size > 0) {
       broadcastLobby(session);
     }
     // Remove empty rooms so memory doesn't grow unbounded

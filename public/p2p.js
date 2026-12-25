@@ -1484,6 +1484,13 @@ export class P2PTransport {
         break;
       }
 
+      case 'roomClosed': {
+        if (!this.isHost && peerId === this.hostPeerId) {
+          this._handleHostLost(msg.reason || 'ホストが退出したためルームが閉じられました');
+        }
+        break;
+      }
+
       case 'ping': {
         this._sendCtrl({ kind: 'pong', t: msg.t }, peerId);
         break;
@@ -1554,42 +1561,18 @@ export class P2PTransport {
     this._sendCtrl({ kind: 'joinPlayer', name: this.playerName }, hostId);
   }
 
-  _handleHostLost() {
+  _handleHostLost(reason = 'ホストが退出したためルームが閉じられました') {
+    if (this.closed) return;
     this.hostPeerId = null;
     this.welcomedByHost = false;
     this._joinRetryCount = 0;
     this._lastHostLobbySeq = 0;
     clearTimeout(this.hostLostTimer);
     this.hostLostTimer = null;
-    this.onMessage({ type: 'toast', text: 'ホストが切断されました。新しいホストを選出中...' });
 
-    const candidates = [this._getSelfMeta()];
-    for (const meta of this.peers.values()) {
-      if (meta && meta.peerId && meta.synced) {
-        candidates.push({ ...meta, hosting: false, inMatch: false, humanCount: 0 });
-      }
-    }
-    candidates.sort(compareHostPriority);
-    const winner = candidates[0];
-
-    if (winner.peerId === this.selfId) {
-      this._becomeHost({ silent: false });
-      this.onMessage({ type: 'toast', text: 'あなたが新しいホストになりました！' });
-    } else {
-      this.hostPeerId = winner.peerId;
-      this._emitStatus({
-        state: 'connected',
-        isHost: false,
-        hostPeerId: winner.peerId,
-        text: '新しいホストへ接続中...',
-      });
-      this.hostLostTimer = setTimeout(() => {
-        this.hostLostTimer = null;
-        if (!this.closed && !this.isHost && this.hostPeerId === winner.peerId && !this.welcomedByHost) {
-          this._requestJoinFromHost(winner.peerId);
-        }
-      }, this._timing.hostLostJoinDelayMs);
-    }
+    // Close the room cleanly when the host leaves/disconnects
+    this.leave({ notifyHostClose: false });
+    this.onMessage({ type: 'roomClosed', reason });
   }
 
   _becomeHost({ silent = true } = {}) {
@@ -1944,12 +1927,24 @@ export class P2PTransport {
     }
   }
 
-  leave() {
-    if (!this.closed && !this.soloOffline && this.bus && this.selfId) {
-      try {
-        this.bus.publish({ ch: 'bye', from: this.selfId });
-      } catch {}
+  leave({ notifyHostClose = true } = {}) {
+    const wasActive = !this.closed && !this.soloOffline;
+    const wasHost = this.isHost;
+    const oldSelfId = this.selfId;
+    const oldBus = this.bus;
+    const closeReason = 'ホストが退出したためルームが閉じられました';
+
+    // Synchronously notify direct DataChannel peers before closing them
+    if (wasActive && wasHost && notifyHostClose) {
+      const closeJson = JSON.stringify({
+        ch: 'ctrl',
+        p: { kind: 'roomClosed', reason: closeReason },
+      });
+      for (const peerId of this.peers.keys()) {
+        this._sendOnDataChannel(peerId, closeJson, { unreliable: false });
+      }
     }
+
     this.closed = true;
     this._connectEpoch++;
     clearTimeout(this.discoveryTimer);
@@ -1979,7 +1974,37 @@ export class P2PTransport {
     for (const peerId of Array.from(this.rtcLinks.keys())) {
       this._closeRtcLink(peerId);
     }
-    this._teardownBus();
+
+    // Flush async roomClosed/bye frames over the relay bus BEFORE closing its sockets
+    clearTimeout(this.relayFallbackTimer);
+    this.relayFallbackTimer = null;
+    this.bus = null;
+    this.relayCount = 0;
+    if (oldBus) {
+      if (wasActive && oldSelfId) {
+        const flushPromises = [];
+        if (wasHost && notifyHostClose) {
+          flushPromises.push(
+            oldBus.publish({
+              ch: 'ctrl',
+              from: oldSelfId,
+              p: { kind: 'roomClosed', reason: closeReason },
+            }).catch(() => {})
+          );
+        }
+        flushPromises.push(
+          oldBus.publish({ ch: 'bye', from: oldSelfId }).catch(() => {})
+        );
+        Promise.allSettled(flushPromises).finally(() => {
+          setTimeout(() => {
+            try { oldBus.close(); } catch {}
+          }, 120);
+        });
+      } else {
+        try { oldBus.close(); } catch {}
+      }
+    }
+
     this.hostPeerId = null;
     this.peers.clear();
     this._triedStrategies.clear();
