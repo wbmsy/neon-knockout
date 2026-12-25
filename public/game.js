@@ -1,4 +1,5 @@
 import { SoundEngine } from './audio.js';
+import { VisualSettings } from './visualSettings.js';
 import { P2PTransport, normalizeRoomCode, generateRandomRoomCode } from './p2p.js';
 import { generateQrSvg } from './lib/qr.mjs';
 
@@ -69,6 +70,7 @@ const entryStatusEl = document.getElementById('entry-status');
 
 const lobbyOverlay = document.getElementById('lobby-overlay');
 const lobbyRoomBadge = document.getElementById('lobby-room-badge');
+const p2pStatusPill = document.getElementById('p2p-status-pill');
 const btnCopyCode = document.getElementById('btn-copy-code');
 const btnLeaveRoom = document.getElementById('btn-leave-room');
 const resultOverlay = document.getElementById('result-overlay');
@@ -105,6 +107,9 @@ const resultWait = document.getElementById('result-wait');
 
 const btnSound = document.getElementById('btn-sound');
 const btnLobbySound = document.getElementById('btn-lobby-sound');
+const btnFlicker = document.getElementById('btn-flicker');
+const btnLobbyFlicker = document.getElementById('btn-lobby-flicker');
+const btnEntryFlicker = document.getElementById('btn-entry-flicker');
 const btnTouchToggle = document.getElementById('btn-touch-toggle');
 const btnFullscreen = document.getElementById('btn-fullscreen');
 const btnLobbyFs = document.getElementById('btn-lobby-fs');
@@ -122,6 +127,7 @@ const btnParry = document.getElementById('btn-parry');
 const chargeCircle = btnAtk.querySelector('.charge-ring circle');
 
 const sound = new SoundEngine();
+const visualSettings = new VisualSettings();
 
 // App State
 let ws = null;
@@ -182,8 +188,10 @@ function showBanner(text, { duration = 900, sudden = false } = {}) {
   bannerEl.textContent = text;
   bannerEl.className = sudden ? 'sudden' : '';
   bannerEl.classList.remove('hidden');
-  // Re-trigger pop animation
-  void bannerEl.offsetWidth;
+  // Re-trigger pop animation (skip aggressive re-pop when reduceFlicker is active)
+  if (!visualSettings.reduceFlicker) {
+    void bannerEl.offsetWidth;
+  }
   clearTimeout(bannerTimer);
   if (duration > 0) {
     bannerTimer = setTimeout(() => bannerEl.classList.add('hidden'), duration);
@@ -421,12 +429,17 @@ async function connectP2P({ roomCode = '', soloOffline = false } = {}) {
   p2p = new P2PTransport({
     onMessage: (msg) => handleIncomingMessage(msg),
     onStatus: (st) => {
+      if (st.strategy && st.strategy !== preferredRelay && activeMode === 'p2p') {
+        preferredRelay = st.strategy;
+        updateEntryModeUI();
+        syncUrlRoomParam(currentRoomCode);
+      }
       if (st.state === 'connecting' && st.text) {
         setEntryStatus(st.text);
       } else if (st.state === 'connected') {
         setEntryStatus('');
-        updateRoomHeaderAndInvite(st);
       }
+      updateRoomHeaderAndInvite(st);
     },
   });
 
@@ -490,6 +503,31 @@ async function detectLocalServer(timeoutMs = 700) {
   }
 }
 
+function updateP2PStatusPill(p2pStatus = null) {
+  if (!p2pStatusPill) return;
+  if (activeMode !== 'p2p') {
+    p2pStatusPill.classList.add('hidden');
+    p2pStatusPill.className = 'status-pill hidden';
+    return;
+  }
+  const relayCount = p2pStatus?.relayCount ?? p2p?.relayCount ?? 0;
+  const peerCount = p2pStatus?.peerCount ?? p2p?.peers?.size ?? 0;
+  p2pStatusPill.classList.remove('hidden');
+  if (p2pStatus?.state === 'error') {
+    p2pStatusPill.className = 'status-pill err';
+    p2pStatusPill.textContent = '✕ 中継エラー';
+  } else if (relayCount === 0 && peerCount === 0) {
+    p2pStatusPill.className = 'status-pill warn';
+    p2pStatusPill.textContent = '⏳ 中継接続中...';
+  } else if (peerCount > 0) {
+    p2pStatusPill.className = 'status-pill ok';
+    p2pStatusPill.textContent = `● 接続済 (相手${peerCount}人 / 中継${relayCount})`;
+  } else {
+    p2pStatusPill.className = 'status-pill ok';
+    p2pStatusPill.textContent = `● 中継${relayCount}本OK・相手待ち`;
+  }
+}
+
 function updateRoomHeaderAndInvite(p2pStatus = null) {
   if (activeMode === 'solo') {
     lobbyRoomBadge.textContent = '🤖 CPU練習モード（オフライン）';
@@ -504,6 +542,7 @@ function updateRoomHeaderAndInvite(p2pStatus = null) {
       : '📶 ローカル共通ロビー';
     btnCopyCode.classList.toggle('hidden', !currentRoomCode);
   }
+  updateP2PStatusPill(p2pStatus);
 
   // Update Invite Box
   lanSelect.innerHTML = '';
@@ -985,6 +1024,48 @@ function syncSoundIcons() {
 btnSound.addEventListener('click', () => { sound.toggleMute(); syncSoundIcons(); });
 btnLobbySound.addEventListener('click', () => { sound.toggleMute(); syncSoundIcons(); });
 
+function syncFlickerButtons() {
+  const st = visualSettings.getButtonState();
+  const buttons = [btnFlicker, btnLobbyFlicker, btnEntryFlicker];
+  for (const btn of buttons) {
+    if (!btn) continue;
+    btn.classList.toggle('active', st.enabled);
+    btn.setAttribute('aria-pressed', String(st.enabled));
+    btn.title = st.title;
+    btn.setAttribute('aria-label', st.ariaLabel);
+    if (btn.classList.contains('icon-btn') || btn.dataset.compact === 'true') {
+      btn.textContent = st.icon;
+    } else {
+      btn.textContent = `${st.icon} ${st.shortLabel}`;
+    }
+  }
+}
+
+function handleToggleFlicker() {
+  const enabled = visualSettings.toggle();
+  if (enabled) {
+    screenShake = 0;
+    flashAlpha = 0;
+    bumperFlash.clear();
+  }
+  syncFlickerButtons();
+  showToast(visualSettings.getButtonState().toast);
+}
+
+visualSettings.onChange((enabled) => {
+  if (enabled) {
+    screenShake = 0;
+    flashAlpha = 0;
+    bumperFlash.clear();
+  }
+  syncFlickerButtons();
+});
+
+if (btnFlicker) btnFlicker.addEventListener('click', handleToggleFlicker);
+if (btnLobbyFlicker) btnLobbyFlicker.addEventListener('click', handleToggleFlicker);
+if (btnEntryFlicker) btnEntryFlicker.addEventListener('click', handleToggleFlicker);
+syncFlickerButtons();
+
 btnTouchToggle.addEventListener('click', () => {
   touchVisible = !touchVisible;
   applyTouchVisibility();
@@ -1273,8 +1354,25 @@ function pumpInput() {
 }
 
 // ================= GAME EVENTS -> VFX & SOUND =================
+function triggerShake(amount) {
+  const scaled = visualSettings.scaleShake(amount);
+  if (scaled > 0) {
+    screenShake = Math.max(screenShake, scaled);
+  }
+}
+
+function triggerFlash(alpha, color) {
+  const scaled = visualSettings.scaleFlash(alpha);
+  if (scaled > 0) {
+    flashAlpha = scaled;
+    flashColor = color;
+  }
+}
+
 function spawnParticles(x, y, color, count, speedMin, speedMax, sizeMin = 2.5, sizeMax = 6, life = 0.45) {
-  for (let i = 0; i < count; i++) {
+  const actualCount = visualSettings.scaleParticleCount(count);
+  const particleColor = visualSettings.softenFlashColor(color);
+  for (let i = 0; i < actualCount; i++) {
     const a = Math.random() * Math.PI * 2;
     const sp = speedMin + Math.random() * (speedMax - speedMin);
     particles.push({
@@ -1283,7 +1381,7 @@ function spawnParticles(x, y, color, count, speedMin, speedMax, sizeMin = 2.5, s
       vx: Math.cos(a) * sp,
       vy: Math.sin(a) * sp,
       r: sizeMin + Math.random() * (sizeMax - sizeMin),
-      color,
+      color: particleColor,
       life,
       maxLife: life,
     });
@@ -1303,12 +1401,12 @@ function handleGameEvent(ev) {
     case 'fight':
       sound.countdown(0);
       showBanner('FIGHT!', { duration: 900 });
-      screenShake = 8;
+      triggerShake(8);
       break;
     case 'suddenDeath':
       sound.ko();
       showBanner('SUDDEN DEATH!\nSTAGE SHRINKING!', { duration: 2200, sudden: true });
-      screenShake = 14;
+      triggerShake(14);
       break;
     case 'slash':
       sound.slash(ev.power);
@@ -1329,10 +1427,9 @@ function handleGameEvent(ev) {
       break;
     case 'hit':
       sound.hit(ev.heavy);
-      screenShake = Math.max(screenShake, ev.heavy ? 18 : 8);
+      triggerShake(ev.heavy ? 18 : 8);
       if (ev.heavy) {
-        flashAlpha = 0.16;
-        flashColor = ev.color;
+        triggerFlash(0.16, ev.color);
       }
       if (ev.targetId === myId || ev.attackerId === myId) {
         vibrate(ev.heavy ? [35, 25, 50] : 22);
@@ -1343,9 +1440,8 @@ function handleGameEvent(ev) {
       break;
     case 'parry':
       sound.parry();
-      screenShake = Math.max(screenShake, 15);
-      flashAlpha = 0.24;
-      flashColor = '#fff6aa';
+      triggerShake(15);
+      triggerFlash(0.24, '#fff6aa');
       if (ev.targetId === myId) vibrate([20, 20, 45]);
       shockwaves.push({ x: ev.x, y: ev.y, r: 10, maxR: 150, color: '#fff380', life: 0.35, maxLife: 0.35 });
       spawnParticles(ev.x, ev.y, '#fff380', 26, 160, 460, 3, 6, 0.45);
@@ -1357,7 +1453,7 @@ function handleGameEvent(ev) {
       break;
     case 'guardBreak':
       sound.ko();
-      screenShake = Math.max(screenShake, 14);
+      triggerShake(14);
       spawnParticles(ev.x, ev.y, '#ff5577', 22, 120, 360, 3, 6, 0.5);
       addFloatText(ev.x, ev.y - 32, 'GUARD BREAK!', '#ff4466', 23);
       break;
@@ -1373,14 +1469,13 @@ function handleGameEvent(ev) {
       break;
     case 'shockwave':
       sound.explosion();
-      screenShake = Math.max(screenShake, 16);
+      triggerShake(16);
       shockwaves.push({ x: ev.x, y: ev.y, r: 15, maxR: ev.radius, color: ev.color, life: 0.42, maxLife: 0.42 });
       break;
     case 'explosion':
       sound.explosion();
-      screenShake = Math.max(screenShake, 22);
-      flashAlpha = 0.2;
-      flashColor = '#ff8844';
+      triggerShake(22);
+      triggerFlash(0.2, '#ff8844');
       shockwaves.push({ x: ev.x, y: ev.y, r: 16, maxR: ev.radius, color: '#ff7733', life: 0.45, maxLife: 0.45 });
       spawnParticles(ev.x, ev.y, '#ffaa33', 34, 120, 520, 3, 8, 0.55);
       break;
@@ -1395,9 +1490,8 @@ function handleGameEvent(ev) {
     }
     case 'ko': {
       sound.ko();
-      screenShake = Math.max(screenShake, 26);
-      flashAlpha = 0.28;
-      flashColor = ev.color;
+      triggerShake(26);
+      triggerFlash(0.28, ev.color);
       if (ev.playerId === myId || ev.killerId === myId) vibrate([60, 30, 80]);
       shockwaves.push({ x: ev.x, y: ev.y, r: 15, maxR: 260, color: ev.color, life: 0.55, maxLife: 0.55 });
       spawnParticles(ev.x, ev.y, ev.color, 46, 150, 620, 3, 9, 0.7);
@@ -1418,6 +1512,38 @@ function handleGameEvent(ev) {
   }
 }
 
+// Prevent mobile viewport pan / rubber-band scroll / iOS pinch-zoom during play
+document.addEventListener('touchmove', (e) => {
+  if (currentPhase === 'playing' || currentPhase === 'countdown') {
+    e.preventDefault();
+  }
+}, { passive: false });
+
+document.addEventListener('gesturestart', (e) => {
+  e.preventDefault();
+});
+
+function snapViewportOrigin() {
+  if (window.scrollX !== 0 || window.scrollY !== 0) {
+    window.scrollTo(0, 0);
+  }
+}
+
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    snapViewportOrigin();
+    resizeCanvas();
+  }, 60);
+});
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', () => {
+    snapViewportOrigin();
+    resizeCanvas();
+    updateRotateOverlay();
+  });
+}
+
 // ================= CANVAS RENDERING =================
 function resizeCanvas() {
   const wrap = document.getElementById('stage-wrap');
@@ -1429,22 +1555,29 @@ function resizeCanvas() {
 
   view.width = rect.width;
   view.height = rect.height;
-  // Fit 1200x800 arena nicely with room for HUD (tighter margins on landscape phones)
+  // Fit 1200x800 arena strictly below the visible HUD so nothing overlaps or clips
   const compactLandscape = rect.height <= 520 && rect.width > rect.height;
+  const hudVisible = hudEl && !hudEl.classList.contains('hidden');
+  const hudBottom = hudVisible ? Math.max(0, hudEl.getBoundingClientRect().bottom - rect.top) : 0;
+  const topMargin = hudVisible ? Math.min(rect.height * 0.28, hudBottom + (compactLandscape ? 4 : 8)) : (compactLandscape ? 8 : 16);
+  const bottomMargin = compactLandscape ? 8 : 16;
   const padX = compactLandscape ? 12 : 24;
-  const padY = compactLandscape ? 26 : 48;
-  const scaleX = (rect.width - padX) / ARENA_W;
-  const scaleY = (rect.height - padY) / ARENA_H;
-  view.scale = Math.max(0.2, Math.min(scaleX, scaleY));
+  const availW = Math.max(120, rect.width - padX);
+  const availH = Math.max(120, rect.height - topMargin - bottomMargin);
+  const scaleX = availW / ARENA_W;
+  const scaleY = availH / ARENA_H;
+  view.scale = Math.max(0.18, Math.min(scaleX, scaleY));
   view.offsetX = (rect.width - ARENA_W * view.scale) / 2;
-  view.offsetY = (rect.height - ARENA_H * view.scale) / 2 + (compactLandscape ? 8 : 12);
+  view.offsetY = topMargin + (availH - ARENA_H * view.scale) / 2;
 }
 
 window.addEventListener('resize', () => {
+  snapViewportOrigin();
   resizeCanvas();
   updateRotateOverlay();
 });
 window.addEventListener('orientationchange', () => setTimeout(() => {
+  snapViewportOrigin();
   resizeCanvas();
   updateRotateOverlay();
 }, 150));
@@ -1472,7 +1605,7 @@ function drawBackground(time) {
   ctx.strokeStyle = 'rgba(0, 210, 255, 0.06)';
   ctx.lineWidth = 1;
   const gridSize = 48;
-  const shift = (time * 18) % gridSize;
+  const shift = visualSettings.reduceFlicker ? 0 : (time * 18) % gridSize;
   ctx.beginPath();
   for (let x = shift; x < view.width; x += gridSize) {
     ctx.moveTo(x, 0);
@@ -1589,7 +1722,7 @@ function drawStage(time) {
   // Glowing neon rim
   ctx.save();
   traceStagePath(stageId, shrink);
-  const pulse = 0.5 + 0.5 * Math.sin(time * (sudden ? 10 : 3));
+  const pulse = visualSettings.getRimPulse(time, sudden);
   const rimColor = sudden
     ? `rgba(255, 45, 110, ${0.75 + 0.25 * pulse})`
     : stageId === 'ice'
@@ -1600,7 +1733,7 @@ function drawStage(time) {
   ctx.strokeStyle = rimColor;
   ctx.lineWidth = sudden ? 6 : 4.5;
   ctx.shadowColor = rimColor;
-  ctx.shadowBlur = sudden ? 24 : 16;
+  ctx.shadowBlur = visualSettings.scaleGlow(sudden ? 24 : 16);
   ctx.stroke();
   ctx.restore();
 
@@ -1610,15 +1743,16 @@ function drawStage(time) {
       const key = `${b.x},${b.y}`;
       const fl = bumperFlash.get(key) || 0;
       if (fl > 0) bumperFlash.set(key, Math.max(0, fl - 0.06));
+      const bStyle = visualSettings.getBumperStyle(fl);
       ctx.save();
       ctx.beginPath();
-      ctx.arc(b.x, b.y, b.r + fl * 6, 0, Math.PI * 2);
-      ctx.fillStyle = fl > 0 ? '#ffffff' : '#18345e';
+      ctx.arc(b.x, b.y, b.r + bStyle.radiusDelta, 0, Math.PI * 2);
+      ctx.fillStyle = bStyle.fillStyle;
       ctx.fill();
       ctx.lineWidth = 4;
-      ctx.strokeStyle = fl > 0 ? '#ffef77' : '#00f0ff';
+      ctx.strokeStyle = bStyle.strokeStyle;
       ctx.shadowColor = '#00f0ff';
-      ctx.shadowBlur = 12 + fl * 16;
+      ctx.shadowBlur = bStyle.shadowBlur;
       ctx.stroke();
       ctx.restore();
     }
@@ -1635,8 +1769,8 @@ function drawStage(time) {
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      // Animated chevrons
-      const shift = ((time * 40) % 18) - 9;
+      // Animated chevrons (steady when reduceFlicker is active)
+      const shift = visualSettings.reduceFlicker ? 0 : ((time * 40) % 18) - 9;
       ctx.strokeStyle = '#66ffff';
       ctx.lineWidth = 3;
       for (let i = -1; i <= 1; i++) {
@@ -1662,15 +1796,16 @@ function drawStage(time) {
       ctx.stroke();
       ctx.restore();
     }
+    const coreStyle = visualSettings.getIceCoreStyle(warn);
     ctx.save();
     ctx.beginPath();
     ctx.arc(core.x, core.y, core.r, 0, Math.PI * 2);
     const cg = ctx.createRadialGradient(core.x, core.y, 4, core.x, core.y, core.r);
-    cg.addColorStop(0, warn > 0 ? '#ffffff' : '#99f6ff');
-    cg.addColorStop(1, warn > 0 ? '#00b8ff' : '#14446e');
+    cg.addColorStop(0, coreStyle.innerColor);
+    cg.addColorStop(1, coreStyle.outerColor);
     ctx.fillStyle = cg;
     ctx.shadowColor = '#55e6ff';
-    ctx.shadowBlur = 18 + warn * 26;
+    ctx.shadowBlur = coreStyle.shadowBlur;
     ctx.fill();
     ctx.strokeStyle = '#c8fbff';
     ctx.lineWidth = 3;
@@ -1683,18 +1818,19 @@ function drawItems(time) {
   if (!gameState) return;
   for (const it of gameState.items || []) {
     const meta = ITEM_META[it.type] || { label: '★', color: '#ffffff' };
-    const bob = Math.sin(time * 5 + it.id) * 4;
+    const bob = visualSettings.reduceFlicker ? 0 : Math.sin(time * 5 + it.id) * 4;
+    const haloDelta = visualSettings.oscillate(time, 8, 2, 0);
     ctx.save();
     ctx.translate(it.x, it.y + bob);
-    // Pulsing glow halo
+    // Pulsing glow halo (steady when reduceFlicker is active)
     ctx.beginPath();
-    ctx.arc(0, 0, 21 + Math.sin(time * 8) * 2, 0, Math.PI * 2);
+    ctx.arc(0, 0, 21 + haloDelta, 0, Math.PI * 2);
     ctx.fillStyle = meta.color + '28';
     ctx.fill();
     ctx.strokeStyle = meta.color;
     ctx.lineWidth = 2.5;
     ctx.shadowColor = meta.color;
-    ctx.shadowBlur = 14;
+    ctx.shadowBlur = visualSettings.scaleGlow(14);
     ctx.stroke();
 
     ctx.shadowBlur = 0;
@@ -1709,14 +1845,14 @@ function drawItems(time) {
 function drawProjectiles(time) {
   if (!gameState) return;
   for (const pr of gameState.projectiles || []) {
-    const pulse = 1 + 0.16 * Math.sin(time * 24);
+    const pulse = 1 + visualSettings.oscillate(time, 24, 0.16, 0);
     ctx.save();
     ctx.translate(pr.x, pr.y);
     ctx.beginPath();
     ctx.arc(0, 0, 14 * pulse, 0, Math.PI * 2);
     ctx.fillStyle = '#ff6622';
     ctx.shadowColor = '#ff5500';
-    ctx.shadowBlur = 20;
+    ctx.shadowBlur = visualSettings.scaleGlow(20);
     ctx.fill();
     ctx.strokeStyle = '#fff599';
     ctx.lineWidth = 3;
@@ -1774,15 +1910,27 @@ function drawPlayers(time, dt) {
       ctx.restore();
     }
 
-    // Blink during invulnerability
-    if (p.invuln && Math.floor(time * 20) % 2 === 0 && !p.dash) {
-      ctx.save();
-      ctx.globalAlpha = 0.45;
-    } else {
-      ctx.save();
+    // Invulnerability feedback (calm steady translucent aura in reduceFlicker mode, blink otherwise)
+    let invulnCalmRing = false;
+    ctx.save();
+    if (p.invuln && !p.dash) {
+      const inv = visualSettings.getInvulnStyle(time);
+      if (inv.alpha < 1) ctx.globalAlpha = inv.alpha;
+      invulnCalmRing = inv.showCalmRing;
     }
 
     ctx.translate(sp.x, sp.y);
+
+    if (invulnCalmRing) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, 29, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(195, 238, 255, 0.65)';
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([5, 5]);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Charge-up Smash aim cone & expanding ring
     if (p.charge > 0.04) {
@@ -1806,7 +1954,7 @@ function drawPlayers(time, dt) {
     if (p.overdrive) {
       ctx.save();
       ctx.beginPath();
-      ctx.arc(0, 0, 31 + Math.sin(time * 22) * 3, 0, Math.PI * 2);
+      ctx.arc(0, 0, 31 + visualSettings.oscillate(time, 22, 3, 0), 0, Math.PI * 2);
       ctx.strokeStyle = '#ffe600';
       ctx.lineWidth = 3;
       ctx.setLineDash([6, 6]);
@@ -1837,7 +1985,7 @@ function drawPlayers(time, dt) {
       ctx.strokeStyle = p.parry ? '#fff380' : '#ffffff';
       ctx.lineWidth = p.parry ? 4.5 : 3;
       ctx.shadowColor = p.parry ? '#fff380' : '#00f0ff';
-      ctx.shadowBlur = p.parry ? 20 : 10;
+      ctx.shadowBlur = visualSettings.scaleGlow(p.parry ? 20 : 10);
       ctx.stroke();
       ctx.restore();
     }
@@ -1863,7 +2011,7 @@ function drawPlayers(time, dt) {
     ctx.arc(0, 0, 22, 0, Math.PI * 2);
     ctx.fillStyle = p.color.dark;
     ctx.shadowColor = p.color.primary;
-    ctx.shadowBlur = p.charge > 0.4 ? 26 : 14;
+    ctx.shadowBlur = visualSettings.scaleGlow(p.charge > 0.4 ? 26 : 14);
     ctx.fill();
     ctx.lineWidth = 3.5;
     ctx.strokeStyle = p.charge > 0.65 ? '#fff380' : p.color.primary;
@@ -1896,8 +2044,9 @@ function drawPlayers(time, dt) {
 
     // Stun / Guard-broken stars
     if (p.stun || p.guardBroken) {
+      const starSpeed = visualSettings.reduceFlicker ? 2.5 : 8;
       for (let i = 0; i < 3; i++) {
-        const ang = time * 8 + (i * Math.PI * 2) / 3;
+        const ang = time * starSpeed + (i * Math.PI * 2) / 3;
         ctx.fillStyle = '#ffee55';
         ctx.beginPath();
         ctx.arc(Math.cos(ang) * 20, -24 + Math.sin(ang) * 6, 3.5, 0, Math.PI * 2);
@@ -1933,14 +2082,14 @@ function drawVfx(dt) {
     ctx.save();
     ctx.translate(s.x, s.y);
     ctx.rotate(s.angle);
-    ctx.globalAlpha = alpha;
+    ctx.globalAlpha = visualSettings.scaleAlpha(alpha, 0.8);
     ctx.beginPath();
     ctx.arc(0, 0, s.range * (0.85 + 0.2 * (1 - alpha)), -half, half);
     ctx.strokeStyle = s.power > 0.55 ? '#fff380' : s.color;
     ctx.lineWidth = (12 + s.power * 16) * alpha;
     ctx.lineCap = 'round';
     ctx.shadowColor = s.color;
-    ctx.shadowBlur = 18;
+    ctx.shadowBlur = visualSettings.scaleGlow(18);
     ctx.stroke();
     ctx.restore();
   }
@@ -1956,13 +2105,13 @@ function drawVfx(dt) {
     const p = 1 - w.life / w.maxLife;
     const rad = w.r + (w.maxR - w.r) * p;
     ctx.save();
-    ctx.globalAlpha = 1 - p;
+    ctx.globalAlpha = visualSettings.scaleAlpha(1 - p, 0.62);
     ctx.beginPath();
     ctx.arc(w.x, w.y, Math.max(1, rad), 0, Math.PI * 2);
     ctx.strokeStyle = w.color;
-    ctx.lineWidth = 6 * (1 - p) + 1.5;
+    ctx.lineWidth = (visualSettings.reduceFlicker ? 4.5 : 6) * (1 - p) + 1.5;
     ctx.shadowColor = w.color;
-    ctx.shadowBlur = 16;
+    ctx.shadowBlur = visualSettings.scaleGlow(16);
     ctx.stroke();
     ctx.restore();
   }
@@ -1981,7 +2130,7 @@ function drawVfx(dt) {
     pt.vy *= 0.94;
     const alpha = pt.life / pt.maxLife;
     ctx.save();
-    ctx.globalAlpha = alpha;
+    ctx.globalAlpha = visualSettings.scaleAlpha(alpha, 0.78);
     ctx.fillStyle = pt.color;
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, pt.r * alpha, 0, Math.PI * 2);
@@ -2025,7 +2174,9 @@ function loop(now) {
   // Apply screen shake
   let sx = 0;
   let sy = 0;
-  if (screenShake > 0.2) {
+  if (visualSettings.reduceFlicker) {
+    screenShake = 0;
+  } else if (screenShake > 0.2) {
     sx = (Math.random() - 0.5) * screenShake;
     sy = (Math.random() - 0.5) * screenShake;
     screenShake *= 0.86;
@@ -2043,7 +2194,9 @@ function loop(now) {
   drawVfx(dt);
   ctx.restore();
 
-  if (flashAlpha > 0.005) {
+  if (visualSettings.reduceFlicker) {
+    flashAlpha = 0;
+  } else if (flashAlpha > 0.005) {
     ctx.save();
     ctx.fillStyle = flashColor;
     ctx.globalAlpha = flashAlpha;
@@ -2068,7 +2221,7 @@ async function bootstrap() {
   const urlRoom = (params.get('room') || '').trim();
   const urlRelay = params.get('relay');
   const urlMode = params.get('mode');
-  if (urlRelay === 'mqtt' || urlRelay === 'nostr') {
+  if (urlRelay === 'mqtt' || urlRelay === 'nostr' || urlRelay === 'torrent') {
     preferredRelay = urlRelay;
   }
 
