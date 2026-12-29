@@ -201,20 +201,162 @@ function showBanner(text, { duration = 900, sudden = false } = {}) {
   }
 }
 
-function pushKillFeed(html, color) {
+function sanitizeHexColor(val, fallback = '#00f0ff') {
+  return typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val) ? val : fallback;
+}
+
+function sanitizeColorObj(color, fallbackPrimary = '#00f0ff', fallbackDark = '#004966') {
+  const primary = sanitizeHexColor(color?.primary, fallbackPrimary);
+  const dark = sanitizeHexColor(color?.dark, fallbackDark);
+  const glow = sanitizeHexColor(color?.glow, primary);
+  return { primary, dark, glow };
+}
+
+function safeInt(val, min = -99999, max = 99999, fallback = 0) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function safeFloat(val, min = -100000, max = 100000, fallback = 0) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function safeText(val, maxLen = 40, fallback = '') {
+  if (val === null || val === undefined) return fallback;
+  return String(val).slice(0, maxLen);
+}
+
+function sanitizeLobbyMessage(msg) {
+  const players = Array.isArray(msg.players)
+    ? msg.players.slice(0, 16).map((p) => ({
+      id: safeText(p?.id, 48),
+      name: safeText(p?.name, 20, 'PLAYER'),
+      slot: safeInt(p?.slot, 0, 15, 0),
+      isHost: Boolean(p?.isHost),
+      isBot: Boolean(p?.isBot),
+      ready: Boolean(p?.ready),
+      color: sanitizeColorObj(p?.color),
+    }))
+    : [];
+  const stages = Array.isArray(msg.stages)
+    ? msg.stages.slice(0, 12).map((st) => ({
+      id: safeText(st?.id, 24),
+      name: safeText(st?.name, 32),
+      subtitle: safeText(st?.subtitle, 80),
+    }))
+    : [];
+  return {
+    type: 'lobby',
+    phase: safeText(msg.phase, 16, 'lobby'),
+    hostId: msg.hostId ? safeText(msg.hostId, 48) : null,
+    stageId: safeText(msg.stageId, 24, 'ring'),
+    stocks: safeInt(msg.stocks, 1, 10, 3),
+    itemsEnabled: Boolean(msg.itemsEnabled),
+    maxPlayers: safeInt(msg.maxPlayers, 2, 16, 10),
+    players,
+    stages,
+  };
+}
+
+function sanitizeStateMessage(msg) {
+  const allowedPhases = new Set(['lobby', 'countdown', 'playing', 'result']);
+  const phase = allowedPhases.has(msg.phase) ? msg.phase : 'playing';
+  const players = Array.isArray(msg.players)
+    ? msg.players.slice(0, 16).map((p) => ({
+      id: safeText(p?.id, 48),
+      name: safeText(p?.name, 20, 'PLAYER'),
+      slot: safeInt(p?.slot, 0, 15, 0),
+      color: sanitizeColorObj(p?.color),
+      x: safeFloat(p?.x, -5000, 5000, CX),
+      y: safeFloat(p?.y, -5000, 5000, CY),
+      vx: safeFloat(p?.vx, -5000, 5000, 0),
+      vy: safeFloat(p?.vy, -5000, 5000, 0),
+      a: safeFloat(p?.a, -100, 100, 0),
+      alive: Boolean(p?.alive),
+      stocks: safeInt(p?.stocks, 0, 20, 0),
+      dmg: safeInt(p?.dmg, 0, 9999, 0),
+      kos: safeInt(p?.kos, 0, 999, 0),
+      dmgDealt: safeInt(p?.dmgDealt, 0, 999999, 0),
+      charge: safeFloat(p?.charge, 0, 5, 0),
+      dash: Boolean(p?.dash),
+      dashCd: safeFloat(p?.dashCd, 0, 10, 0),
+      invuln: Boolean(p?.invuln),
+      guard: Boolean(p?.guard),
+      parry: Boolean(p?.parry),
+      stun: Boolean(p?.stun),
+      guardBroken: Boolean(p?.guardBroken),
+      overdrive: Boolean(p?.overdrive),
+      shield: Boolean(p?.shield),
+      bomb: Boolean(p?.bomb),
+    }))
+    : [];
+  const items = Array.isArray(msg.items)
+    ? msg.items.slice(0, 20).map((it) => ({
+      id: safeInt(it?.id, 0, 10000000, 0),
+      type: safeText(it?.type, 24),
+      x: safeFloat(it?.x, -5000, 5000, CX),
+      y: safeFloat(it?.y, -5000, 5000, CY),
+    }))
+    : [];
+  const projectiles = Array.isArray(msg.projectiles)
+    ? msg.projectiles.slice(0, 32).map((pr) => ({
+      id: safeInt(pr?.id, 0, 10000000, 0),
+      x: safeFloat(pr?.x, -5000, 5000, CX),
+      y: safeFloat(pr?.y, -5000, 5000, CY),
+    }))
+    : [];
+  const events = Array.isArray(msg.events) ? msg.events.slice(0, 32) : [];
+  const winnerIds = Array.isArray(msg.winnerIds)
+    ? msg.winnerIds.slice(0, 16).map((id) => safeText(id, 48))
+    : [];
+  const placements = Array.isArray(msg.placements)
+    ? msg.placements.slice(0, 16).map((id) => safeText(id, 48))
+    : [];
+  return {
+    type: 'state',
+    phase,
+    hostId: msg.hostId ? safeText(msg.hostId, 48) : null,
+    stageId: safeText(msg.stageId, 24, 'ring'),
+    matchTime: safeFloat(msg.matchTime, 0, 86400, 0),
+    shrink: safeFloat(msg.shrink, 0.2, 2.0, 1.0),
+    suddenDeath: Boolean(msg.suddenDeath),
+    pulseWarning: safeFloat(msg.pulseWarning, 0, 1, 0),
+    players,
+    items,
+    projectiles,
+    events,
+    winnerIds,
+    placements,
+  };
+}
+
+function pushKillFeed({ killerName, playerName, color }) {
   const el = document.createElement('div');
   el.className = 'kill-item';
-  el.style.borderRightColor = color || '#ff2e97';
-  el.innerHTML = html;
+  el.style.borderRightColor = sanitizeHexColor(color, '#ff2e97');
+  if (killerName) {
+    el.appendChild(document.createTextNode('💥 '));
+    const kStrong = document.createElement('strong');
+    kStrong.textContent = safeText(killerName, 20);
+    el.appendChild(kStrong);
+    el.appendChild(document.createTextNode(' が '));
+    const pStrong = document.createElement('strong');
+    pStrong.textContent = safeText(playerName, 20);
+    el.appendChild(pStrong);
+    el.appendChild(document.createTextNode(' を吹き飛ばした！'));
+  } else {
+    el.appendChild(document.createTextNode('💀 '));
+    const pStrong = document.createElement('strong');
+    pStrong.textContent = safeText(playerName, 20);
+    el.appendChild(pStrong);
+    el.appendChild(document.createTextNode(' が場外落下！'));
+  }
   killFeedEl.appendChild(el);
   while (killFeedEl.children.length > 4) killFeedEl.firstChild.remove();
   setTimeout(() => el.remove(), 4200);
-}
-
-function escapeHtml(str) {
-  return String(str).replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-  }[c]));
 }
 
 // ================= NETWORK / TRANSPORT (P2P + WEBSOCKET HYBRID) =================
@@ -285,7 +427,7 @@ function handleIncomingMessage(msg) {
   }
 
   if (msg.type === 'welcome') {
-    myId = msg.playerId;
+    myId = safeText(msg.playerId, 48);
     const savedName = localStorage.getItem('nk_name');
     if (savedName) {
       inputName.value = savedName;
@@ -293,20 +435,20 @@ function handleIncomingMessage(msg) {
         send({ type: 'setName', name: savedName });
       }
     } else {
-      inputName.value = msg.name;
+      inputName.value = safeText(msg.name, 12);
     }
     setEntryStatus('');
     return;
   }
 
   if (msg.type === 'spectator') {
-    showToast(msg.reason);
+    showToast(safeText(msg.reason, 160, '観戦モードです'));
     setEntryStatus('');
     return;
   }
 
   if (msg.type === 'roomClosed') {
-    const reason = msg.reason || 'ホストが退出したためルームが閉じられました';
+    const reason = safeText(msg.reason, 160) || 'ホストが退出したためルームが閉じられました';
     leaveRoomToEntry();
     setEntryStatus(reason, true);
     showToast(reason);
@@ -314,13 +456,13 @@ function handleIncomingMessage(msg) {
   }
 
   if (msg.type === 'toast') {
-    showToast(msg.text);
+    showToast(safeText(msg.text, 160));
     return;
   }
 
   if (msg.type === 'lobby') {
-    lobbyState = msg;
-    if (msg.phase === 'lobby') {
+    lobbyState = sanitizeLobbyMessage(msg);
+    if (lobbyState.phase === 'lobby') {
       switchPhase('lobby');
     }
     renderLobby();
@@ -328,16 +470,16 @@ function handleIncomingMessage(msg) {
   }
 
   if (msg.type === 'state') {
-    gameState = msg;
+    gameState = sanitizeStateMessage(msg);
     lastStateReceivedAt = performance.now();
-    if (msg.phase !== currentPhase) {
-      switchPhase(msg.phase);
+    if (gameState.phase !== currentPhase) {
+      switchPhase(gameState.phase);
     }
-    if (msg.events && msg.events.length > 0) {
-      for (const e of msg.events) handleGameEvent(e);
+    if (gameState.events && gameState.events.length > 0) {
+      for (const e of gameState.events) handleGameEvent(e);
     }
     updateHud();
-    if (msg.phase === 'result') {
+    if (gameState.phase === 'result') {
       renderResult();
     }
   }
@@ -566,7 +708,7 @@ function updateRoomHeaderAndInvite(p2pStatus = null) {
   updateP2PStatusPill(p2pStatus);
 
   // Update Invite Box
-  lanSelect.innerHTML = '';
+  lanSelect.replaceChildren();
   netBadgeEl.className = 'net-badge';
 
   if (activeMode === 'solo') {
@@ -700,7 +842,7 @@ function switchPhase(phase) {
     touchControlsEl.classList.add('hidden');
     appEl.classList.remove('touch-active');
     bannerEl.classList.add('hidden');
-    killFeedEl.innerHTML = '';
+    killFeedEl.replaceChildren();
   } else if (phase === 'lobby') {
     entryOverlay.classList.add('hidden');
     lobbyOverlay.classList.remove('hidden');
@@ -709,7 +851,7 @@ function switchPhase(phase) {
     touchControlsEl.classList.add('hidden');
     appEl.classList.remove('touch-active');
     bannerEl.classList.add('hidden');
-    killFeedEl.innerHTML = '';
+    killFeedEl.replaceChildren();
   } else if (phase === 'countdown' || phase === 'playing') {
     entryOverlay.classList.add('hidden');
     lobbyOverlay.classList.add('hidden');
@@ -761,29 +903,47 @@ function renderLobby() {
   const players = lobbyState.players || [];
   const maxPlayers = lobbyState.maxPlayers || 10;
   playerCountEl.textContent = `(${players.length}/${maxPlayers})`;
-  playersListEl.innerHTML = '';
+  playersListEl.replaceChildren();
   playersListEl.classList.toggle('many', players.length > 4);
 
   const sortedPlayers = [...players].sort((a, b) => a.slot - b.slot);
   for (const p of sortedPlayers) {
+    const primary = sanitizeHexColor(p.color?.primary);
     const div = document.createElement('div');
     div.className = 'player-slot';
-    div.style.borderColor = p.color.primary;
-    const badges = [];
-    if (p.id === myId) badges.push('<span class="badge you">YOU</span>');
-    if (p.isHost) badges.push('<span class="badge host">HOST</span>');
-    if (p.isBot) badges.push('<span class="badge bot">CPU</span>');
+    div.style.borderColor = primary;
+
+    const dot = document.createElement('div');
+    dot.className = 'player-dot';
+    dot.style.background = primary;
+    dot.style.boxShadow = `0 0 10px ${primary}`;
+
+    const info = document.createElement('div');
+    info.className = 'player-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'player-name';
+    nameEl.textContent = p.name;
+
+    const badgesEl = document.createElement('div');
+    badgesEl.className = 'player-badges';
+    const addBadge = (cls, label) => {
+      const span = document.createElement('span');
+      span.className = `badge ${cls}`;
+      span.textContent = label;
+      badgesEl.appendChild(span);
+    };
+    if (p.id === myId) addBadge('you', 'YOU');
+    if (p.isHost) addBadge('host', 'HOST');
+    if (p.isBot) addBadge('bot', 'CPU');
     if (!p.isHost && !p.isBot) {
-      badges.push(p.ready ? '<span class="badge ready">READY</span>' : '<span class="badge waiting">準備中</span>');
+      addBadge(p.ready ? 'ready' : 'waiting', p.ready ? 'READY' : '準備中');
     }
 
-    div.innerHTML = `
-      <div class="player-dot" style="background:${p.color.primary};box-shadow:0 0 10px ${p.color.primary}"></div>
-      <div class="player-info">
-        <div class="player-name">${escapeHtml(p.name)}</div>
-        <div class="player-badges">${badges.join('')}</div>
-      </div>
-    `;
+    info.appendChild(nameEl);
+    info.appendChild(badgesEl);
+    div.appendChild(dot);
+    div.appendChild(info);
     playersListEl.appendChild(div);
   }
 
@@ -802,12 +962,19 @@ function renderLobby() {
   }
 
   // Stages
-  stageListEl.innerHTML = '';
+  stageListEl.replaceChildren();
   for (const st of lobbyState.stages || []) {
     const btn = document.createElement('button');
     btn.className = 'stage-card' + (lobbyState.stageId === st.id ? ' active' : '');
     btn.disabled = !host;
-    btn.innerHTML = `<div class="stage-title">${escapeHtml(st.name)}</div><div class="stage-sub">${escapeHtml(st.subtitle)}</div>`;
+    const titleEl = document.createElement('div');
+    titleEl.className = 'stage-title';
+    titleEl.textContent = st.name;
+    const subEl = document.createElement('div');
+    subEl.className = 'stage-sub';
+    subEl.textContent = st.subtitle;
+    btn.appendChild(titleEl);
+    btn.appendChild(subEl);
     btn.addEventListener('click', () => {
       if (host) send({ type: 'config', stageId: st.id });
     });
@@ -863,7 +1030,7 @@ function renderResult() {
     resultWinnerEl.style.color = '#ffffff';
   }
 
-  resultTableEl.innerHTML = '';
+  resultTableEl.replaceChildren();
   const orderedIds = gameState.placements && gameState.placements.length > 0
     ? gameState.placements
     : gameState.players.map((p) => p.id);
@@ -871,18 +1038,39 @@ function renderResult() {
   orderedIds.forEach((id, idx) => {
     const p = byId.get(id);
     if (!p) return;
+    const primary = sanitizeHexColor(p.color?.primary);
     const row = document.createElement('div');
     row.className = 'result-row' + (idx === 0 ? ' first' : '');
     const medals = ['🥇', '🥈', '🥉'];
     const rankLabel = medals[idx] || `${idx + 1}th`;
-    row.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px;">
-        <strong>${rankLabel}</strong>
-        <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${p.color.primary}"></span>
-        <strong>${escapeHtml(p.name)}</strong>
-      </div>
-      <div style="font-size:12px;color:#b8c8e8;">KO: <strong>${p.kos}</strong> / 与ダメ: <strong>${p.dmgDealt}%</strong></div>
-    `;
+
+    const left = document.createElement('div');
+    left.style.display = 'flex';
+    left.style.alignItems = 'center';
+    left.style.gap = '8px';
+
+    const rankEl = document.createElement('strong');
+    rankEl.textContent = rankLabel;
+    const dot = document.createElement('span');
+    dot.style.display = 'inline-block';
+    dot.style.width = '10px';
+    dot.style.height = '10px';
+    dot.style.borderRadius = '50%';
+    dot.style.background = primary;
+    const nameEl = document.createElement('strong');
+    nameEl.textContent = p.name;
+    left.append(rankEl, dot, nameEl);
+
+    const right = document.createElement('div');
+    right.style.fontSize = '12px';
+    right.style.color = '#b8c8e8';
+    const koStrong = document.createElement('strong');
+    koStrong.textContent = String(safeInt(p.kos, 0, 999));
+    const dmgStrong = document.createElement('strong');
+    dmgStrong.textContent = `${safeInt(p.dmgDealt, 0, 999999)}%`;
+    right.append('KO: ', koStrong, ' / 与ダメ: ', dmgStrong);
+
+    row.append(left, right);
     resultTableEl.appendChild(row);
   });
 }
@@ -914,27 +1102,47 @@ function updateHud() {
   if (sig !== lastHudPlayersSig) {
     lastHudPlayersSig = sig;
     hudPlayersEl.classList.toggle('compact', gameState.players.length > 4);
-    hudPlayersEl.innerHTML = gameState.players.map((p) => {
-      const pips = [];
-      for (let i = 0; i < Math.max(maxStocks, p.stocks); i++) {
-        pips.push(`<span class="stock-pip ${i < p.stocks ? '' : 'lost'}" style="background:${p.color.primary};color:${p.color.primary}"></span>`);
+    const frag = document.createDocumentFragment();
+    for (const p of gameState.players) {
+      const primary = sanitizeHexColor(p.color?.primary);
+      const card = document.createElement('div');
+      card.className = 'hud-card' + (p.id === myId ? ' me' : '') + (p.stocks <= 0 ? ' dead' : '');
+      card.style.borderColor = `${primary}88`;
+
+      const top = document.createElement('div');
+      top.className = 'hud-card-top';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'hud-name';
+      nameEl.style.color = primary;
+      nameEl.textContent = p.name;
+      const buffsEl = document.createElement('span');
+      buffsEl.className = 'hud-buffs';
+      buffsEl.textContent = (p.overdrive ? '⚡' : '') + (p.shield ? '🛡️' : '') + (p.bomb ? '💣' : '');
+      top.append(nameEl, buffsEl);
+
+      const mid = document.createElement('div');
+      mid.className = 'hud-card-mid';
+      const dmgEl = document.createElement('span');
+      dmgEl.className = 'hud-dmg';
+      dmgEl.style.color = damageColor(p.dmg);
+      dmgEl.textContent = `${p.dmg}%`;
+
+      const stocksEl = document.createElement('div');
+      stocksEl.className = 'hud-stocks';
+      const pipCount = Math.min(10, Math.max(maxStocks, p.stocks));
+      for (let i = 0; i < pipCount; i++) {
+        const pip = document.createElement('span');
+        pip.className = 'stock-pip' + (i < p.stocks ? '' : ' lost');
+        pip.style.background = primary;
+        pip.style.color = primary;
+        stocksEl.appendChild(pip);
       }
-      const buffs = (p.overdrive ? '⚡' : '') + (p.shield ? '🛡️' : '') + (p.bomb ? '💣' : '');
-      const deadClass = p.stocks <= 0 ? ' dead' : '';
-      const meClass = p.id === myId ? ' me' : '';
-      return `
-        <div class="hud-card${meClass}${deadClass}" style="border-color:${p.color.primary}88">
-          <div class="hud-card-top">
-            <span class="hud-name" style="color:${p.color.primary}">${escapeHtml(p.name)}</span>
-            <span class="hud-buffs">${buffs}</span>
-          </div>
-          <div class="hud-card-mid">
-            <span class="hud-dmg" style="color:${damageColor(p.dmg)}">${p.dmg}%</span>
-            <div class="hud-stocks">${pips.join('')}</div>
-          </div>
-        </div>
-      `;
-    }).join('');
+
+      mid.append(dmgEl, stocksEl);
+      card.append(top, mid);
+      frag.appendChild(card);
+    }
+    hudPlayersEl.replaceChildren(frag);
   }
 
   // Update mobile touch button visual indicators
@@ -972,7 +1180,7 @@ relaySelector.querySelectorAll('.seg-btn').forEach((b) => {
 });
 
 btnRandomCode.addEventListener('click', () => {
-  entryRoomInput.value = generateRandomRoomCode(4);
+  entryRoomInput.value = generateRandomRoomCode(10);
   entryRoomInput.focus();
   entryRoomInput.select();
 });
@@ -1422,19 +1630,22 @@ function triggerFlash(alpha, color) {
   const scaled = visualSettings.scaleFlash(alpha);
   if (scaled > 0) {
     flashAlpha = scaled;
-    flashColor = color;
+    flashColor = sanitizeHexColor(color, '#ffffff');
   }
 }
 
 function spawnParticles(x, y, color, count, speedMin, speedMax, sizeMin = 2.5, sizeMax = 6, life = 0.45) {
-  const actualCount = visualSettings.scaleParticleCount(count);
-  const particleColor = visualSettings.softenFlashColor(color);
+  if (particles.length >= 420) return;
+  const actualCount = Math.min(visualSettings.scaleParticleCount(count), 420 - particles.length);
+  const particleColor = visualSettings.softenFlashColor(sanitizeHexColor(color, '#ffffff'));
+  const sx = safeFloat(x, -5000, 5000, CX);
+  const sy = safeFloat(y, -5000, 5000, CY);
   for (let i = 0; i < actualCount; i++) {
     const a = Math.random() * Math.PI * 2;
     const sp = speedMin + Math.random() * (speedMax - speedMin);
     particles.push({
-      x,
-      y,
+      x: sx,
+      y: sy,
       vx: Math.cos(a) * sp,
       vy: Math.sin(a) * sp,
       r: sizeMin + Math.random() * (sizeMax - sizeMin),
@@ -1446,15 +1657,28 @@ function spawnParticles(x, y, color, count, speedMin, speedMax, sizeMin = 2.5, s
 }
 
 function addFloatText(x, y, text, color, size = 20) {
-  floatTexts.push({ x, y, vy: -65, text, color, size, life: 0.9, maxLife: 0.9 });
+  if (floatTexts.length >= 40) floatTexts.shift();
+  floatTexts.push({
+    x: safeFloat(x, -5000, 5000, CX),
+    y: safeFloat(y, -5000, 5000, CY),
+    vy: -65,
+    text: safeText(text, 32),
+    color: sanitizeHexColor(color, '#ffffff'),
+    size: safeInt(size, 10, 48, 20),
+    life: 0.9,
+    maxLife: 0.9,
+  });
 }
 
 function handleGameEvent(ev) {
+  if (!ev || typeof ev !== 'object') return;
   switch (ev.type) {
-    case 'countdown':
-      sound.countdown(ev.value);
-      showBanner(String(ev.value), { duration: 850 });
+    case 'countdown': {
+      const val = safeInt(ev.value, 1, 10, 1);
+      sound.countdown(val);
+      showBanner(String(val), { duration: 850 });
       break;
+    }
     case 'fight':
       sound.countdown(0);
       showBanner('FIGHT!', { duration: 900 });
@@ -1466,24 +1690,26 @@ function handleGameEvent(ev) {
       triggerShake(14);
       break;
     case 'slash':
-      sound.slash(ev.power);
-      slashes.push({
-        x: ev.x,
-        y: ev.y,
-        angle: ev.angle,
-        range: ev.range,
-        power: ev.power,
-        color: ev.color,
-        life: 0.22,
-        maxLife: 0.22,
-      });
+      sound.slash(safeFloat(ev.power, 0, 2, 0.2));
+      if (slashes.length < 40) {
+        slashes.push({
+          x: safeFloat(ev.x, -5000, 5000, CX),
+          y: safeFloat(ev.y, -5000, 5000, CY),
+          angle: safeFloat(ev.angle, -100, 100, 0),
+          range: safeFloat(ev.range, 20, 300, 80),
+          power: safeFloat(ev.power, 0, 2, 0.2),
+          color: sanitizeHexColor(ev.color, '#00f0ff'),
+          life: 0.22,
+          maxLife: 0.22,
+        });
+      }
       break;
     case 'dash':
       sound.dash();
       spawnParticles(ev.x, ev.y, ev.color, 10, 60, 220, 2, 5, 0.28);
       break;
     case 'hit':
-      sound.hit(ev.heavy);
+      sound.hit(Boolean(ev.heavy));
       triggerShake(ev.heavy ? 18 : 8);
       if (ev.heavy) {
         triggerFlash(0.16, ev.color);
@@ -1493,16 +1719,18 @@ function handleGameEvent(ev) {
       }
       spawnParticles(ev.x, ev.y, ev.color, ev.heavy ? 28 : 14, 140, ev.heavy ? 520 : 320, 3, 7, 0.45);
       spawnParticles(ev.x, ev.y, '#ffffff', ev.heavy ? 12 : 6, 80, 280, 2, 4, 0.3);
-      addFloatText(ev.x, ev.y - 26, `+${ev.dmg}%`, ev.heavy ? '#ffdf55' : '#ffffff', ev.heavy ? 26 : 19);
+      addFloatText(ev.x, safeFloat(ev.y, -5000, 5000, CY) - 26, `+${safeInt(ev.dmg, 0, 999)}%`, ev.heavy ? '#ffdf55' : '#ffffff', ev.heavy ? 26 : 19);
       break;
     case 'parry':
       sound.parry();
       triggerShake(15);
       triggerFlash(0.24, '#fff6aa');
       if (ev.targetId === myId) vibrate([20, 20, 45]);
-      shockwaves.push({ x: ev.x, y: ev.y, r: 10, maxR: 150, color: '#fff380', life: 0.35, maxLife: 0.35 });
+      if (shockwaves.length < 30) {
+        shockwaves.push({ x: safeFloat(ev.x, -5000, 5000, CX), y: safeFloat(ev.y, -5000, 5000, CY), r: 10, maxR: 150, color: '#fff380', life: 0.35, maxLife: 0.35 });
+      }
       spawnParticles(ev.x, ev.y, '#fff380', 26, 160, 460, 3, 6, 0.45);
-      addFloatText(ev.x, ev.y - 32, 'PERFECT PARRY!', '#fff380', 24);
+      addFloatText(ev.x, safeFloat(ev.y, -5000, 5000, CY) - 32, 'PERFECT PARRY!', '#fff380', 24);
       break;
     case 'guardHit':
       sound.bumper();
@@ -1512,56 +1740,94 @@ function handleGameEvent(ev) {
       sound.ko();
       triggerShake(14);
       spawnParticles(ev.x, ev.y, '#ff5577', 22, 120, 360, 3, 6, 0.5);
-      addFloatText(ev.x, ev.y - 32, 'GUARD BREAK!', '#ff4466', 23);
+      addFloatText(ev.x, safeFloat(ev.y, -5000, 5000, CY) - 32, 'GUARD BREAK!', '#ff4466', 23);
       break;
     case 'shieldBreak':
       sound.parry();
-      shockwaves.push({ x: ev.x, y: ev.y, r: 14, maxR: 95, color: '#66d9ff', life: 0.3, maxLife: 0.3 });
-      addFloatText(ev.x, ev.y - 28, 'SHIELD BLOCK!', '#66d9ff', 20);
+      if (shockwaves.length < 30) {
+        shockwaves.push({ x: safeFloat(ev.x, -5000, 5000, CX), y: safeFloat(ev.y, -5000, 5000, CY), r: 14, maxR: 95, color: '#66d9ff', life: 0.3, maxLife: 0.3 });
+      }
+      addFloatText(ev.x, safeFloat(ev.y, -5000, 5000, CY) - 28, 'SHIELD BLOCK!', '#66d9ff', 20);
       break;
     case 'bumper':
       sound.bumper();
-      bumperFlash.set(`${ev.x},${ev.y}`, 1.0);
+      bumperFlash.set(`${safeFloat(ev.x, -5000, 5000, CX)},${safeFloat(ev.y, -5000, 5000, CY)}`, 1.0);
       spawnParticles(ev.x, ev.y, '#00f0ff', 10, 90, 240, 2, 4, 0.25);
       break;
     case 'shockwave':
       sound.explosion();
       triggerShake(16);
-      shockwaves.push({ x: ev.x, y: ev.y, r: 15, maxR: ev.radius, color: ev.color, life: 0.42, maxLife: 0.42 });
+      if (shockwaves.length < 30) {
+        shockwaves.push({
+          x: safeFloat(ev.x, -5000, 5000, CX),
+          y: safeFloat(ev.y, -5000, 5000, CY),
+          r: 15,
+          maxR: safeFloat(ev.radius, 20, 600, 180),
+          color: sanitizeHexColor(ev.color, '#55e6ff'),
+          life: 0.42,
+          maxLife: 0.42,
+        });
+      }
       break;
     case 'explosion':
       sound.explosion();
       triggerShake(22);
       triggerFlash(0.2, '#ff8844');
-      shockwaves.push({ x: ev.x, y: ev.y, r: 16, maxR: ev.radius, color: '#ff7733', life: 0.45, maxLife: 0.45 });
+      if (shockwaves.length < 30) {
+        shockwaves.push({
+          x: safeFloat(ev.x, -5000, 5000, CX),
+          y: safeFloat(ev.y, -5000, 5000, CY),
+          r: 16,
+          maxR: safeFloat(ev.radius, 20, 600, 180),
+          color: '#ff7733',
+          life: 0.45,
+          maxLife: 0.45,
+        });
+      }
       spawnParticles(ev.x, ev.y, '#ffaa33', 34, 120, 520, 3, 8, 0.55);
       break;
     case 'itemPickup': {
       sound.pickup();
       const meta = ITEM_META[ev.itemType];
       if (meta) {
-        addFloatText(ev.x, ev.y - 24, `${meta.label} ${meta.name}`, meta.color, 18);
+        addFloatText(ev.x, safeFloat(ev.y, -5000, 5000, CY) - 24, `${meta.label} ${meta.name}`, meta.color, 18);
         spawnParticles(ev.x, ev.y, meta.color, 16, 80, 260, 2.5, 5, 0.4);
       }
       break;
     }
     case 'ko': {
+      const evColor = sanitizeHexColor(ev.color, '#ff2e97');
+      const ex = safeFloat(ev.x, -5000, 5000, CX);
+      const ey = safeFloat(ev.y, -5000, 5000, CY);
       sound.ko();
       triggerShake(26);
-      triggerFlash(0.28, ev.color);
+      triggerFlash(0.28, evColor);
       if (ev.playerId === myId || ev.killerId === myId) vibrate([60, 30, 80]);
-      shockwaves.push({ x: ev.x, y: ev.y, r: 15, maxR: 260, color: ev.color, life: 0.55, maxLife: 0.55 });
-      spawnParticles(ev.x, ev.y, ev.color, 46, 150, 620, 3, 9, 0.7);
-      spawnParticles(ev.x, ev.y, '#ffffff', 18, 120, 420, 2, 5, 0.5);
-      addFloatText(ev.x, ev.y, 'RING OUT!', ev.color, 30);
-      const msg = ev.killerName
-        ? `💥 <strong>${escapeHtml(ev.killerName)}</strong> が <strong>${escapeHtml(ev.playerName)}</strong> を吹き飛ばした！`
-        : `💀 <strong>${escapeHtml(ev.playerName)}</strong> が場外落下！`;
-      pushKillFeed(msg, ev.color);
+      if (shockwaves.length < 30) {
+        shockwaves.push({ x: ex, y: ey, r: 15, maxR: 260, color: evColor, life: 0.55, maxLife: 0.55 });
+      }
+      spawnParticles(ex, ey, evColor, 46, 150, 620, 3, 9, 0.7);
+      spawnParticles(ex, ey, '#ffffff', 18, 120, 420, 2, 5, 0.5);
+      addFloatText(ex, ey, 'RING OUT!', evColor, 30);
+      pushKillFeed({
+        killerName: ev.killerName ? safeText(ev.killerName, 20) : '',
+        playerName: safeText(ev.playerName, 20, 'PLAYER'),
+        color: evColor,
+      });
       break;
     }
     case 'respawn':
-      shockwaves.push({ x: ev.x, y: ev.y, r: 60, maxR: 8, color: ev.color, life: 0.3, maxLife: 0.3 });
+      if (shockwaves.length < 30) {
+        shockwaves.push({
+          x: safeFloat(ev.x, -5000, 5000, CX),
+          y: safeFloat(ev.y, -5000, 5000, CY),
+          r: 60,
+          maxR: 8,
+          color: sanitizeHexColor(ev.color, '#00f0ff'),
+          life: 0.3,
+          maxLife: 0.3,
+        });
+      }
       break;
     case 'gameOver':
       sound.victory();

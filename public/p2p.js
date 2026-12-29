@@ -45,6 +45,12 @@ const HOST_CLAIM_COOLDOWN_MS = 700;
 const RELAY_STATE_TICK_DIVISOR = 4; // 60Hz / 4 = 15Hz over relay fallback (vs 30Hz over direct WebRTC)
 const RELAY_INPUT_MIN_INTERVAL_MS = 65; // Cap continuous stick relay input to ~15Hz (buttons always instant)
 
+const E2EE_VERSION = 3;
+const E2EE_PBKDF2_ITERATIONS = 100000;
+const MAX_RELAY_PAYLOAD_BYTES = 65536;
+const MAX_MQTT_BUFFER_BYTES = 262144;
+const MAX_TRACKED_PEERS = 32;
+
 const RANDOM_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const PEER_ID_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 
@@ -67,6 +73,118 @@ function bytesToHex(bytes) {
     out += bytes[i].toString(16).padStart(2, '0');
   }
   return out;
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== 'string' || hex.length === 0 || (hex.length & 1) !== 0 || !/^[0-9a-f]+$/i.test(hex)) {
+    return null;
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  if (typeof b64 !== 'string' || b64.length === 0) return null;
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function deriveRoomE2eeKey(normalizedKey, roomKey) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  try {
+    const baseKey = await subtle.importKey(
+      'raw',
+      textEncoder.encode(normalizedKey),
+      'PBKDF2',
+      false,
+      ['deriveKey']
+    );
+    return await subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: textEncoder.encode(`neon-knockout-e2ee-v3:${roomKey}`),
+        iterations: E2EE_PBKDF2_ITERATIONS,
+        hash: 'SHA-256',
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function encryptRelayEnvelope(e2eeKey, roomKey, envelope) {
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ivB64 = bytesToBase64(iv);
+  const plaintext = textEncoder.encode(JSON.stringify(envelope));
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: textEncoder.encode(roomKey) },
+    e2eeKey,
+    plaintext
+  );
+  return {
+    ivB64,
+    wireText: JSON.stringify({
+      v: E2EE_VERSION,
+      iv: ivB64,
+      ct: bytesToBase64(new Uint8Array(ctBuf)),
+    }),
+  };
+}
+
+async function decryptRelayEnvelope(e2eeKey, roomKey, outer) {
+  if (!outer || typeof outer !== 'object') return null;
+  if (e2eeKey) {
+    // Strict E2EE: reject unencrypted / downgrade packets when E2EE is active
+    if (outer.v !== E2EE_VERSION || typeof outer.iv !== 'string' || typeof outer.ct !== 'string') {
+      return null;
+    }
+    const iv = base64ToBytes(outer.iv);
+    const ct = base64ToBytes(outer.ct);
+    if (!iv || iv.length !== 12 || !ct || ct.length < 16) return null;
+    try {
+      const ptBuf = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv, additionalData: textEncoder.encode(roomKey) },
+        e2eeKey,
+        ct
+      );
+      const env = JSON.parse(textDecoder.decode(ptBuf));
+      return env && typeof env === 'object' ? env : null;
+    } catch {
+      return null;
+    }
+  }
+  // Fallback only when WebCrypto (crypto.subtle) is unavailable (e.g. plain HTTP LAN)
+  if (outer.v === E2EE_VERSION) return null;
+  return outer;
+}
+
+function isValidPeerId(id) {
+  return typeof id === 'string' && id.length >= 1 && id.length <= 48;
 }
 
 /**
@@ -144,7 +262,7 @@ export function normalizeRoomCode(raw) {
   };
 }
 
-export function generateRandomRoomCode(len = 4) {
+export function generateRandomRoomCode(len = 10) {
   let out = '';
   const bytes = new Uint8Array(len);
   crypto.getRandomValues(bytes);
@@ -199,9 +317,10 @@ async function loadSchnorr() {
 }
 
 class NostrRelayBus {
-  constructor({ urls, roomKey, selfId, onEnvelope, onRelayCountChange }) {
+  constructor({ urls, roomKey, e2eeKey = null, selfId, onEnvelope, onRelayCountChange }) {
     this.urls = urls;
     this.roomKey = roomKey;
+    this.e2eeKey = e2eeKey;
     this.selfId = selfId;
     this.kind = deriveNostrKind(roomKey);
     this.onEnvelope = onEnvelope;
@@ -212,6 +331,8 @@ class NostrRelayBus {
     this.pubKeyHex = '';
     this.conns = new Map(); // url -> { ws, subId, open, reconnectTimer, retryMs, openedAt }
     this.seenIds = new Set();
+    this.peerPubkeys = new Map(); // peerId -> verified pubKeyHex
+    this.pubkeyToPeer = new Map(); // pubKeyHex -> peerId
     this.closed = false;
     this._lastOpenCount = 0;
   }
@@ -265,23 +386,7 @@ class NostrRelayBus {
 
     ws.addEventListener('message', (ev) => {
       if (this.closed) return;
-      let frame;
-      try { frame = JSON.parse(ev.data); } catch { return; }
-      if (!Array.isArray(frame) || frame[0] !== 'EVENT') return;
-      const eventObj = frame[2];
-      if (!eventObj || !eventObj.id || typeof eventObj.content !== 'string') return;
-      if (this.seenIds.has(eventObj.id)) return;
-      this.seenIds.add(eventObj.id);
-      if (this.seenIds.size > 2000) {
-        // Trim oldest half
-        const arr = Array.from(this.seenIds);
-        this.seenIds = new Set(arr.slice(arr.length - 1000));
-      }
-      let env;
-      try { env = JSON.parse(eventObj.content); } catch { return; }
-      if (!env || env.from === this.selfId) return;
-      if (env.to && env.to !== this.selfId) return;
-      this.onEnvelope(env);
+      void this._handleIncomingEvent(ev.data);
     });
 
     const onDrop = () => {
@@ -297,6 +402,87 @@ class NostrRelayBus {
 
     ws.addEventListener('close', onDrop);
     ws.addEventListener('error', onDrop);
+  }
+
+  _rememberSeenId(id) {
+    this.seenIds.add(id);
+    if (this.seenIds.size > 2000) {
+      const arr = Array.from(this.seenIds);
+      this.seenIds = new Set(arr.slice(arr.length - 1000));
+    }
+  }
+
+  async _handleIncomingEvent(rawData) {
+    if (this.closed || !this.schnorr) return;
+    if (typeof rawData !== 'string' || rawData.length > MAX_RELAY_PAYLOAD_BYTES) return;
+    let frame;
+    try { frame = JSON.parse(rawData); } catch { return; }
+    if (!Array.isArray(frame) || frame[0] !== 'EVENT') return;
+    const eventObj = frame[2];
+    if (
+      !eventObj ||
+      eventObj.kind !== this.kind ||
+      typeof eventObj.id !== 'string' ||
+      typeof eventObj.pubkey !== 'string' ||
+      typeof eventObj.sig !== 'string' ||
+      typeof eventObj.created_at !== 'number' ||
+      !Array.isArray(eventObj.tags) ||
+      typeof eventObj.content !== 'string'
+    ) {
+      return;
+    }
+    if (eventObj.id.length !== 64 || eventObj.pubkey.length !== 64 || eventObj.sig.length !== 128) {
+      return;
+    }
+    if (this.seenIds.has(eventObj.id)) return;
+    this._rememberSeenId(eventObj.id);
+
+    // Reject stale or far-future events
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSec - eventObj.created_at) > CLOCK_SKEW_SEC * 2) return;
+
+    // Verify Nostr event ID hash and BIP-340 Schnorr signature
+    const serialized = JSON.stringify([
+      0,
+      eventObj.pubkey,
+      eventObj.created_at,
+      eventObj.kind,
+      eventObj.tags,
+      eventObj.content,
+    ]);
+    const expectedIdBytes = sha256Bytes(serialized);
+    if (bytesToHex(expectedIdBytes) !== eventObj.id) return;
+
+    const sigBytes = hexToBytes(eventObj.sig);
+    const pubBytes = hexToBytes(eventObj.pubkey);
+    if (!sigBytes || !pubBytes) return;
+    let sigValid = false;
+    try {
+      sigValid = await this.schnorr.verifyAsync(sigBytes, expectedIdBytes, pubBytes);
+    } catch {
+      return;
+    }
+    if (!sigValid || this.closed) return;
+
+    let outer;
+    try { outer = JSON.parse(eventObj.content); } catch { return; }
+    const env = await decryptRelayEnvelope(this.e2eeKey, this.roomKey, outer);
+    if (!env || this.closed) return;
+    if (!isValidPeerId(env.from) || env.from === this.selfId) return;
+    if (env.to && env.to !== this.selfId) return;
+
+    // Bind peerId <-> verified Nostr pubkey (TOFU per session) to prevent sender spoofing
+    const boundPub = this.peerPubkeys.get(env.from);
+    if (boundPub && boundPub !== eventObj.pubkey) return;
+    const boundPeer = this.pubkeyToPeer.get(eventObj.pubkey);
+    if (boundPeer && boundPeer !== env.from) return;
+    if (!boundPub) {
+      if (this.peerPubkeys.size >= 64) return;
+      this.peerPubkeys.set(env.from, eventObj.pubkey);
+      this.pubkeyToPeer.set(eventObj.pubkey, env.from);
+    }
+
+    this.onEnvelope(env);
   }
 
   getOpenCount() {
@@ -327,20 +513,29 @@ class NostrRelayBus {
     openConns.sort((a, b) => a.openedAt - b.openedAt);
     const targets = maxRelays > 0 ? openConns.slice(0, maxRelays) : openConns;
 
-    const content = JSON.stringify(envelope);
+    let content;
+    if (this.e2eeKey) {
+      const enc = await encryptRelayEnvelope(this.e2eeKey, this.roomKey, envelope);
+      content = enc.wireText;
+    } else {
+      content = JSON.stringify(envelope);
+    }
+    if (this.closed) return;
+
     const created_at = Math.floor(Date.now() / 1000);
     const tags = [['x', this.roomKey]];
     const serialized = JSON.stringify([0, this.pubKeyHex, created_at, this.kind, tags, content]);
     const idBytes = sha256Bytes(serialized);
     const id = bytesToHex(idBytes);
     const sigBytes = await this.schnorr.signAsync(idBytes, this.secretKey);
+    if (this.closed) return;
     const sig = bytesToHex(sigBytes);
     const frame = JSON.stringify([
       'EVENT',
       { id, pubkey: this.pubKeyHex, created_at, kind: this.kind, tags, content, sig },
     ]);
 
-    this.seenIds.add(id);
+    this._rememberSeenId(id);
     for (const c of targets) {
       try { c.ws.send(frame); } catch {}
     }
@@ -415,8 +610,10 @@ function mqttBuildPublish(topic, text) {
 const MQTT_PINGREQ = new Uint8Array([0xc0, 0x00]);
 
 class MqttRelayBus {
-  constructor({ urls, roomKey, selfId, onEnvelope, onRelayCountChange }) {
+  constructor({ urls, roomKey, e2eeKey = null, selfId, onEnvelope, onRelayCountChange }) {
     this.urls = urls;
+    this.roomKey = roomKey;
+    this.e2eeKey = e2eeKey;
     this.topic = `nk2/${roomKey}`;
     this.selfId = selfId;
     this.onEnvelope = onEnvelope;
@@ -473,6 +670,11 @@ class MqttRelayBus {
     ws.addEventListener('message', (ev) => {
       if (this.closed || !(ev.data instanceof ArrayBuffer)) return;
       const chunk = new Uint8Array(ev.data);
+      if (state.buf.length + chunk.length > MAX_MQTT_BUFFER_BYTES) {
+        state.buf = new Uint8Array(0);
+        try { ws.close(); } catch {}
+        return;
+      }
       state.buf = state.buf.length === 0 ? chunk : concatBytes(state.buf, chunk);
       this._drainMqttBuffer(url, state);
     });
@@ -536,26 +738,43 @@ class MqttRelayBus {
         // PUBLISH
         const tlen = (buf[bodyStart] << 8) | buf[bodyStart + 1];
         const pStart = bodyStart + 2 + tlen;
-        if (pStart <= bodyEnd) {
+        if (pStart <= bodyEnd && bodyEnd - pStart <= MAX_RELAY_PAYLOAD_BYTES) {
           const text = textDecoder.decode(buf.subarray(pStart, bodyEnd));
-          let env;
-          try { env = JSON.parse(text); } catch { continue; }
-          if (!env || env.from === this.selfId) continue;
-          if (env.to && env.to !== this.selfId) continue;
-          if (env.mid) {
-            if (this.seenIds.has(env.mid)) continue;
-            this.seenIds.add(env.mid);
-            if (this.seenIds.size > 2000) {
-              const arr = Array.from(this.seenIds);
-              this.seenIds = new Set(arr.slice(arr.length - 1000));
-            }
-          }
-          this.onEnvelope(env);
+          void this._handleIncomingPayload(text);
         }
       }
     }
     state.buf = i > 0 ? buf.subarray(i) : buf;
     void url;
+  }
+
+  _rememberSeenId(id) {
+    this.seenIds.add(id);
+    if (this.seenIds.size > 2000) {
+      const arr = Array.from(this.seenIds);
+      this.seenIds = new Set(arr.slice(arr.length - 1000));
+    }
+  }
+
+  async _handleIncomingPayload(text) {
+    if (this.closed || text.length > MAX_RELAY_PAYLOAD_BYTES) return;
+    let outer;
+    try { outer = JSON.parse(text); } catch { return; }
+    if (!outer || typeof outer !== 'object') return;
+
+    const dedupId = this.e2eeKey
+      ? (typeof outer.iv === 'string' ? outer.iv : null)
+      : (typeof outer.mid === 'string' ? outer.mid : null);
+    if (dedupId) {
+      if (this.seenIds.has(dedupId)) return;
+      this._rememberSeenId(dedupId);
+    }
+
+    const env = await decryptRelayEnvelope(this.e2eeKey, this.roomKey, outer);
+    if (!env || this.closed) return;
+    if (!isValidPeerId(env.from) || env.from === this.selfId) return;
+    if (env.to && env.to !== this.selfId) return;
+    this.onEnvelope(env);
   }
 
   getOpenCount() {
@@ -584,8 +803,19 @@ class MqttRelayBus {
 
     openConns.sort((a, b) => a.openedAt - b.openedAt);
     const targets = maxRelays > 0 ? openConns.slice(0, maxRelays) : openConns;
-    const withId = envelope.mid ? envelope : { ...envelope, mid: randomId(10) };
-    const pkt = mqttBuildPublish(this.topic, JSON.stringify(withId));
+
+    let wireText;
+    if (this.e2eeKey) {
+      const enc = await encryptRelayEnvelope(this.e2eeKey, this.roomKey, envelope);
+      if (this.closed) return;
+      this._rememberSeenId(enc.ivB64);
+      wireText = enc.wireText;
+    } else {
+      const mid = envelope.mid || randomId(10);
+      this._rememberSeenId(mid);
+      wireText = JSON.stringify({ ...envelope, mid });
+    }
+    const pkt = mqttBuildPublish(this.topic, wireText);
     for (const c of targets) {
       try { c.ws.send(pkt); } catch {}
     }
@@ -630,6 +860,8 @@ export class P2PTransport {
     this.strategy = 'nostr';
     this.roomDisplay = '';
     this.roomKey = '';
+    this.e2eeKey = null;
+    this.e2eeEnabled = false;
     this.playerName = '';
     this.soloOffline = false;
 
@@ -723,6 +955,7 @@ export class P2PTransport {
       text: '',
       strategy: this.strategy,
       relayCount: this.relayCount,
+      e2ee: this.e2eeEnabled,
       roomDisplay: this.roomDisplay,
       isHost: this.isHost,
       hostPeerId: this.hostPeerId,
@@ -778,6 +1011,9 @@ export class P2PTransport {
     }
     this.roomDisplay = norm.display;
     this.roomKey = hashRoomKey(norm.key);
+    this.e2eeKey = await deriveRoomE2eeKey(norm.key, this.roomKey);
+    this.e2eeEnabled = Boolean(this.e2eeKey);
+    if (this.closed || epoch !== this._connectEpoch) return;
     this.selfId = 'p_' + randomId(12);
 
     this._emitStatus({
@@ -831,6 +1067,7 @@ export class P2PTransport {
         strategy: this.strategy,
         urls: VERIFIED_RELAYS[this.strategy],
         roomKey: this.roomKey,
+        e2eeKey: this.e2eeKey,
         selfId: this.selfId,
         onEnvelope,
         onRelayCountChange,
@@ -839,6 +1076,7 @@ export class P2PTransport {
       this.bus = new MqttRelayBus({
         urls: VERIFIED_RELAYS.mqtt,
         roomKey: this.roomKey,
+        e2eeKey: this.e2eeKey,
         selfId: this.selfId,
         onEnvelope,
         onRelayCountChange,
@@ -847,6 +1085,7 @@ export class P2PTransport {
       this.bus = new NostrRelayBus({
         urls: VERIFIED_RELAYS.nostr,
         roomKey: this.roomKey,
+        e2eeKey: this.e2eeKey,
         selfId: this.selfId,
         onEnvelope,
         onRelayCountChange,
@@ -950,10 +1189,11 @@ export class P2PTransport {
 
   _handleRelayEnvelope(env) {
     const peerId = env.from;
-    if (!peerId || peerId === this.selfId) return;
+    if (!isValidPeerId(peerId) || peerId === this.selfId) return;
 
     // Update liveness timestamp whenever any packet arrives from this peer
     const isNewPeer = !this.peers.has(peerId);
+    if (isNewPeer && this.peers.size >= MAX_TRACKED_PEERS) return;
     const meta = this.peers.get(peerId);
     if (meta) {
       meta.lastSeen = Date.now();
@@ -1069,9 +1309,10 @@ export class P2PTransport {
         this._emitStatus();
       });
       dc.addEventListener('message', (ev) => {
-        if (this.closed || typeof ev.data !== 'string') return;
+        if (this.closed || typeof ev.data !== 'string' || ev.data.length > MAX_RELAY_PAYLOAD_BYTES) return;
         let pkt;
         try { pkt = JSON.parse(ev.data); } catch { return; }
+        if (!pkt || typeof pkt !== 'object') return;
         const peerMeta = this.peers.get(peerId);
         if (peerMeta) peerMeta.lastSeen = Date.now();
         if (pkt.ch === 'ctrl') this._handleCtrl(pkt.p, peerId);
@@ -2006,6 +2247,8 @@ export class P2PTransport {
     }
 
     this.hostPeerId = null;
+    this.e2eeKey = null;
+    this.e2eeEnabled = false;
     this.peers.clear();
     this._triedStrategies.clear();
   }
