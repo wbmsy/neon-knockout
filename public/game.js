@@ -286,6 +286,8 @@ function sanitizeStateMessage(msg) {
       invuln: Boolean(p?.invuln),
       guard: Boolean(p?.guard),
       parry: Boolean(p?.parry),
+      guardE: safeFloat(p?.guardE, 0, 1, 1),
+      guardCd: safeFloat(p?.guardCd, 0, 10, 0),
       stun: Boolean(p?.stun),
       guardBroken: Boolean(p?.guardBroken),
       overdrive: Boolean(p?.overdrive),
@@ -1151,6 +1153,7 @@ function updateHud() {
     const pct = Math.min(1, me.charge / 1.05);
     chargeCircle.style.strokeDashoffset = String(283 * (1 - pct));
     btnDash.classList.toggle('cooldown', me.dashCd > 0.05);
+    btnParry.classList.toggle('cooldown', me.guardCd > 0.05 || me.guardBroken || (!me.guard && me.guardE < 0.25));
   }
 }
 
@@ -2308,13 +2311,20 @@ function drawPlayers(time, dt) {
 
     // Active Guard / Parry barrier
     if (p.guard || p.parry) {
+      const gRatio = Math.max(0, Math.min(1, p.guardE ?? 1));
       ctx.save();
       ctx.beginPath();
       ctx.arc(0, 0, 32, 0, Math.PI * 2);
-      ctx.fillStyle = p.parry ? 'rgba(255, 245, 130, 0.32)' : 'rgba(180, 230, 255, 0.18)';
+      ctx.fillStyle = p.parry ? 'rgba(255, 245, 130, 0.32)' : 'rgba(180, 230, 255, 0.16)';
       ctx.fill();
-      ctx.strokeStyle = p.parry ? '#fff380' : '#ffffff';
-      ctx.lineWidth = p.parry ? 4.5 : 3;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, 32, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * gRatio);
+      ctx.strokeStyle = p.parry ? '#fff380' : gRatio < 0.3 ? '#ff8899' : '#ffffff';
+      ctx.lineWidth = p.parry ? 4.5 : 3.2;
       ctx.shadowColor = p.parry ? '#fff380' : '#00f0ff';
       ctx.shadowBlur = visualSettings.scaleGlow(p.parry ? 20 : 10);
       ctx.stroke();
