@@ -125,6 +125,8 @@ const btnAtk = document.getElementById('btn-atk');
 const btnDash = document.getElementById('btn-dash');
 const btnParry = document.getElementById('btn-parry');
 const chargeCircle = btnAtk.querySelector('.charge-ring circle');
+const guardCircle = btnParry.querySelector('.guard-ring-fill');
+const parrySubLabel = btnParry.querySelector('.act-sub');
 
 const sound = new SoundEngine();
 const visualSettings = new VisualSettings();
@@ -153,6 +155,7 @@ let pingMs = null;
 let lastStateReceivedAt = 0;
 let lastHudTimerStr = '';
 let lastHudPlayersSig = '';
+const hudGuardFills = new Map(); // playerId -> HTMLElement
 
 // Viewport mapping (updated on resize)
 const view = { width: 1, height: 1, scale: 1, offsetX: 0, offsetY: 0 };
@@ -505,6 +508,7 @@ function disconnectAll() {
   gameState = null;
   lastHudTimerStr = '';
   lastHudPlayersSig = '';
+  hudGuardFills.clear();
   smoothPlayers.clear();
   lastInputSent = '';
 }
@@ -1084,6 +1088,15 @@ function damageColor(dmg) {
   return '#ff3366';
 }
 
+function guardGaugeColor(p, ratio = p.guardE ?? 1) {
+  if (p.guardBroken) return '#ff3b5c';
+  if (p.parry) return '#fff380';
+  if (p.guardCd > 0.01) return '#ffaa44';
+  if (!p.guard && ratio < 0.25) return '#ff5c77';
+  if (ratio < 0.3) return '#ff8899';
+  return '#55e6ff';
+}
+
 function updateHud() {
   if (!gameState) return;
   const secs = Math.floor(gameState.matchTime || 0);
@@ -1103,6 +1116,7 @@ function updateHud() {
   }
   if (sig !== lastHudPlayersSig) {
     lastHudPlayersSig = sig;
+    hudGuardFills.clear();
     hudPlayersEl.classList.toggle('compact', gameState.players.length > 4);
     const frag = document.createDocumentFragment();
     for (const p of gameState.players) {
@@ -1140,11 +1154,27 @@ function updateHud() {
         stocksEl.appendChild(pip);
       }
 
+      const guardTrack = document.createElement('div');
+      guardTrack.className = 'hud-guard-track';
+      const guardFill = document.createElement('div');
+      guardFill.className = 'hud-guard-fill';
+      guardTrack.appendChild(guardFill);
+      hudGuardFills.set(p.id, guardFill);
+
       mid.append(dmgEl, stocksEl);
-      card.append(top, mid);
+      card.append(top, mid, guardTrack);
       frag.appendChild(card);
     }
     hudPlayersEl.replaceChildren(frag);
+  }
+
+  // Update barrier recovery bars in HUD without rebuilding DOM
+  for (const p of gameState.players) {
+    const fill = hudGuardFills.get(p.id);
+    if (!fill) continue;
+    const gRatio = Math.max(0, Math.min(1, p.guardE ?? 1));
+    fill.style.width = `${Math.round(gRatio * 100)}%`;
+    fill.style.backgroundColor = guardGaugeColor(p, gRatio);
   }
 
   // Update mobile touch button visual indicators
@@ -1153,7 +1183,28 @@ function updateHud() {
     const pct = Math.min(1, me.charge / 1.05);
     chargeCircle.style.strokeDashoffset = String(283 * (1 - pct));
     btnDash.classList.toggle('cooldown', me.dashCd > 0.05);
-    btnParry.classList.toggle('cooldown', me.guardCd > 0.05 || me.guardBroken || (!me.guard && me.guardE < 0.25));
+
+    const gRatio = Math.max(0, Math.min(1, me.guardE ?? 1));
+    const guardUnavailable = me.guardCd > 0.05 || me.guardBroken || (!me.guard && gRatio < 0.25);
+    btnParry.classList.toggle('cooldown', guardUnavailable);
+    if (guardCircle) {
+      guardCircle.style.strokeDashoffset = String(283 * (1 - gRatio));
+      guardCircle.style.stroke = guardGaugeColor(me, gRatio);
+    }
+    if (parrySubLabel) {
+      const gPct = Math.round(gRatio * 100);
+      if (me.guardBroken) {
+        parrySubLabel.textContent = 'ブレイク';
+      } else if (me.guardCd > 0.05) {
+        parrySubLabel.textContent = `待機 ${gPct}%`;
+      } else if (!me.guard && gRatio < 0.25) {
+        parrySubLabel.textContent = `回復 ${gPct}%`;
+      } else if (gRatio < 0.99) {
+        parrySubLabel.textContent = `ガード ${gPct}%`;
+      } else {
+        parrySubLabel.textContent = 'ガード';
+      }
+    }
   }
 }
 
@@ -2198,8 +2249,21 @@ function drawPlayers(time, dt) {
   for (const p of gameState.players) {
     let sp = smoothPlayers.get(p.id);
     if (!sp) {
-      sp = { x: p.x, y: p.y, a: p.a, trail: [], wasAlive: p.alive };
+      sp = { x: p.x, y: p.y, a: p.a, trail: [], wasAlive: p.alive, guardE: p.guardE ?? 1, guardBarHold: 0 };
       smoothPlayers.set(p.id, sp);
+    }
+
+    const targetGuardE = Math.max(0, Math.min(1, p.guardE ?? 1));
+    if (!sp.wasAlive && p.alive || targetGuardE < sp.guardE) {
+      sp.guardE = targetGuardE;
+    } else {
+      sp.guardE += (targetGuardE - sp.guardE) * Math.min(1, dt * 18);
+      if (Math.abs(targetGuardE - sp.guardE) < 0.004) sp.guardE = targetGuardE;
+    }
+    if (p.guard || p.guardBroken || p.guardCd > 0.01 || sp.guardE < 0.995) {
+      sp.guardBarHold = 0.55;
+    } else if (sp.guardBarHold > 0) {
+      sp.guardBarHold = Math.max(0, sp.guardBarHold - dt);
     }
 
     const targetX = p.x + (p.vx || 0) * sinceSnap;
@@ -2311,7 +2375,7 @@ function drawPlayers(time, dt) {
 
     // Active Guard / Parry barrier
     if (p.guard || p.parry) {
-      const gRatio = Math.max(0, Math.min(1, p.guardE ?? 1));
+      const gRatio = Math.max(0, Math.min(1, sp.guardE));
       ctx.save();
       ctx.beginPath();
       ctx.arc(0, 0, 32, 0, Math.PI * 2);
@@ -2404,6 +2468,33 @@ function drawPlayers(time, dt) {
     ctx.font = '900 13px sans-serif';
     ctx.fillStyle = damageColor(p.dmg);
     ctx.fillText(`${p.dmg}%`, 0, 38);
+
+    // Barrier energy / recovery bar below damage % (visible while guarding, cooling down, or recharging)
+    if (sp.guardBarHold > 0) {
+      const barW = 44;
+      const barH = 5;
+      const bx = -barW / 2;
+      const by = 44;
+      const gRatio = Math.max(0, Math.min(1, sp.guardE));
+      const fullFade = (!p.guard && !p.guardBroken && p.guardCd <= 0.01 && gRatio >= 0.995)
+        ? Math.min(1, sp.guardBarHold / 0.35)
+        : 1;
+      const barColor = guardGaugeColor(p, gRatio);
+
+      ctx.save();
+      ctx.globalAlpha *= fullFade;
+      ctx.fillStyle = 'rgba(7, 12, 26, 0.85)';
+      ctx.fillRect(bx - 1, by - 1, barW + 2, barH + 2);
+      ctx.fillStyle = barColor;
+      ctx.fillRect(bx, by, barW * gRatio, barH);
+      // 25% minimum usable threshold tick
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+      ctx.fillRect(bx + barW * 0.25 - 0.75, by - 0.5, 1.5, barH + 1);
+      ctx.strokeStyle = gRatio >= 0.995 ? 'rgba(140, 245, 255, 0.75)' : 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx - 0.5, by - 0.5, barW + 1, barH + 1);
+      ctx.restore();
+    }
 
     ctx.restore();
   }
