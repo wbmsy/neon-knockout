@@ -78,6 +78,7 @@ const hudPlayersEl = document.getElementById('hud-players');
 const hudTimerEl = document.getElementById('hud-timer');
 const hudPingEl = document.getElementById('hud-ping');
 const bannerEl = document.getElementById('banner');
+const suddenAlertEl = document.getElementById('sudden-alert');
 const killFeedEl = document.getElementById('kill-feed');
 const toastEl = document.getElementById('toast');
 
@@ -177,6 +178,8 @@ let isMobileTouch = touchVisible && (Math.min(window.screen?.width || 9999, wind
 let rotatePromptDismissed = false;
 let toastTimer = null;
 let bannerTimer = null;
+let suddenAlertTimer = null;
+let suddenAlertHideTimer = null;
 let pingMs = null;
 let lastStateReceivedAt = 0;
 let lastHudTimerStr = '';
@@ -203,6 +206,8 @@ const bumperFlash = new Map();
 let screenShake = 0;
 let flashAlpha = 0;
 let flashColor = '#ffffff';
+let suddenIntroTimer = 0;
+const SUDDEN_INTRO_DURATION = 2.4;
 
 function vibrate(pattern) {
   if (navigator.vibrate) {
@@ -217,9 +222,9 @@ function showToast(text) {
   toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2600);
 }
 
-function showBanner(text, { duration = 900, sudden = false } = {}) {
+function showBanner(text, { duration = 900 } = {}) {
   bannerEl.textContent = text;
-  bannerEl.className = sudden ? 'sudden' : '';
+  bannerEl.className = '';
   bannerEl.classList.remove('hidden');
   // Re-trigger pop animation (skip aggressive re-pop when reduceFlicker is active)
   if (!visualSettings.reduceFlicker) {
@@ -228,6 +233,52 @@ function showBanner(text, { duration = 900, sudden = false } = {}) {
   clearTimeout(bannerTimer);
   if (duration > 0) {
     bannerTimer = setTimeout(() => bannerEl.classList.add('hidden'), duration);
+  }
+}
+
+function updateSuddenAlertPosition() {
+  if (!suddenAlertEl) return;
+  const wrap = document.getElementById('stage-wrap');
+  if (!wrap) return;
+  const rect = wrap.getBoundingClientRect();
+  const hudVisible = hudEl && !hudEl.classList.contains('hidden');
+  const hudBottom = hudVisible ? Math.max(0, hudEl.getBoundingClientRect().bottom - rect.top) : 0;
+  const topPx = Math.round(Math.min(rect.height * 0.28, hudBottom + 6));
+  suddenAlertEl.style.setProperty('--sudden-alert-top', `${Math.max(8, topPx)}px`);
+}
+
+function hideSuddenAlert() {
+  clearTimeout(suddenAlertTimer);
+  clearTimeout(suddenAlertHideTimer);
+  if (suddenAlertEl) {
+    suddenAlertEl.classList.remove('exiting');
+    suddenAlertEl.classList.add('hidden');
+  }
+}
+
+function showSuddenAlert(duration = 2500) {
+  if (!suddenAlertEl) return;
+  clearTimeout(suddenAlertTimer);
+  clearTimeout(suddenAlertHideTimer);
+  updateSuddenAlertPosition();
+  suddenAlertEl.classList.remove('exiting', 'hidden');
+  if (!visualSettings.reduceFlicker) {
+    void suddenAlertEl.offsetWidth;
+  }
+  if (duration > 0) {
+    const exitAnimMs = visualSettings.reduceFlicker ? 0 : 260;
+    const holdMs = Math.max(0, duration - exitAnimMs);
+    suddenAlertTimer = setTimeout(() => {
+      if (exitAnimMs > 0) {
+        suddenAlertEl.classList.add('exiting');
+        suddenAlertHideTimer = setTimeout(() => {
+          suddenAlertEl.classList.remove('exiting');
+          suddenAlertEl.classList.add('hidden');
+        }, exitAnimMs);
+      } else {
+        suddenAlertEl.classList.add('hidden');
+      }
+    }, holdMs);
   }
 }
 
@@ -880,6 +931,9 @@ function switchPhase(phase) {
     touchControlsEl.classList.add('hidden');
     appEl.classList.remove('touch-active');
     bannerEl.classList.add('hidden');
+    hideSuddenAlert();
+    suddenIntroTimer = 0;
+    hudTimerEl.classList.remove('sudden');
     killFeedEl.replaceChildren();
   } else if (phase === 'lobby') {
     entryOverlay.classList.add('hidden');
@@ -889,12 +943,20 @@ function switchPhase(phase) {
     touchControlsEl.classList.add('hidden');
     appEl.classList.remove('touch-active');
     bannerEl.classList.add('hidden');
+    hideSuddenAlert();
+    suddenIntroTimer = 0;
+    hudTimerEl.classList.remove('sudden');
     killFeedEl.replaceChildren();
   } else if (phase === 'countdown' || phase === 'playing') {
     entryOverlay.classList.add('hidden');
     lobbyOverlay.classList.add('hidden');
     resultOverlay.classList.add('hidden');
     hudEl.classList.remove('hidden');
+    if (phase === 'countdown') {
+      hideSuddenAlert();
+      suddenIntroTimer = 0;
+      hudTimerEl.classList.remove('sudden');
+    }
     applyTouchVisibility();
     resizeCanvas();
   } else if (phase === 'result') {
@@ -904,6 +966,8 @@ function switchPhase(phase) {
     hudEl.classList.remove('hidden');
     touchControlsEl.classList.add('hidden');
     appEl.classList.remove('touch-active');
+    hideSuddenAlert();
+    suddenIntroTimer = 0;
     resizeCanvas();
   }
   updateRotateOverlay();
@@ -1134,10 +1198,16 @@ function updateHud() {
   const secs = Math.floor(gameState.matchTime || 0);
   const mm = String(Math.floor(secs / 60)).padStart(2, '0');
   const ss = String(secs % 60).padStart(2, '0');
-  const timerStr = gameState.suddenDeath ? `🔥 ${mm}:${ss}` : `${mm}:${ss}`;
+  const isSudden = Boolean(gameState.suddenDeath);
+  const timerStr = isSudden ? `🔥 ${mm}:${ss}` : `${mm}:${ss}`;
   if (timerStr !== lastHudTimerStr) {
     lastHudTimerStr = timerStr;
     hudTimerEl.textContent = timerStr;
+  }
+  hudTimerEl.classList.toggle('sudden', isSudden);
+  if (!isSudden && suddenIntroTimer > 0) {
+    suddenIntroTimer = 0;
+    hideSuddenAlert();
   }
 
   const maxStocks = (lobbyState && lobbyState.stocks) || 3;
@@ -1772,9 +1842,11 @@ function handleGameEvent(ev) {
       triggerShake(8);
       break;
     case 'suddenDeath':
-      sound.ko();
-      showBanner('SUDDEN DEATH!\nSTAGE SHRINKING!', { duration: 2200, sudden: true });
-      triggerShake(14);
+      sound.suddenDeath();
+      showSuddenAlert(2500);
+      suddenIntroTimer = SUDDEN_INTRO_DURATION;
+      triggerShake(10);
+      vibrate([30, 40, 50]);
       break;
     case 'slash':
       sound.slash(safeFloat(ev.power, 0, 2, 0.2));
@@ -2016,6 +2088,7 @@ function resizeCanvas() {
   view.scale = Math.max(0.18, Math.min(scaleX, scaleY));
   view.offsetX = (rect.width - ARENA_W * view.scale) / 2;
   view.offsetY = topMargin + (availH - ARENA_H * view.scale) / 2;
+  updateSuddenAlertPosition();
 }
 
 window.addEventListener('resize', () => {
@@ -2414,6 +2487,33 @@ function drawStage(time) {
   ctx.shadowBlur = visualSettings.scaleGlow(sudden ? 26 : 18);
   ctx.stroke();
   ctx.restore();
+
+  // Sudden Death intro inward shrink-warning rings along the stage contour (non-blocking)
+  if (suddenIntroTimer > 0) {
+    const progress = 1 - suddenIntroTimer / SUDDEN_INTRO_DURATION;
+    const waves = visualSettings.reduceFlicker
+      ? [{ start: 0.0, span: 0.85, maxAlpha: 0.45, color: '#ff4d88' }]
+      : [
+          { start: 0.0, span: 0.62, maxAlpha: 0.85, color: '#ff2e7a' },
+          { start: 0.24, span: 0.66, maxAlpha: 0.72, color: '#ffdf55' },
+        ];
+    for (const w of waves) {
+      const t = (progress - w.start) / w.span;
+      if (t <= 0 || t >= 1) continue;
+      const eased = 1 - (1 - t) * (1 - t);
+      const offset = 115 * (1 - eased) - 4 * eased;
+      const alpha = Math.sin(t * Math.PI) * w.maxAlpha;
+      ctx.save();
+      traceStagePath(stageId, shrink, offset);
+      ctx.strokeStyle = w.color;
+      ctx.globalAlpha = visualSettings.scaleAlpha(alpha, 0.75);
+      ctx.lineWidth = visualSettings.reduceFlicker ? 3 : 4.5 - 1.5 * eased;
+      ctx.shadowColor = w.color;
+      ctx.shadowBlur = visualSettings.scaleGlow(18);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
 
   // Stage-specific interactive gimmicks (upgraded visuals!)
   if (stageId === 'ring') {
@@ -3120,6 +3220,49 @@ function loop(now) {
   drawPlayers(time, dt);
   drawVfx(dt);
   ctx.restore();
+
+  // Peripheral screen-edge warning vignette for Sudden Death (keeps center 100% clear)
+  if (suddenIntroTimer > 0) {
+    suddenIntroTimer = Math.max(0, suddenIntroTimer - dt);
+    const progress = 1 - suddenIntroTimer / SUDDEN_INTRO_DURATION;
+    const envelope = Math.sin(Math.min(1, progress) * Math.PI);
+    const pulseWave = visualSettings.reduceFlicker
+      ? 1
+      : 0.55 + 0.45 * Math.sin(progress * Math.PI * 5);
+    const intensity = envelope * pulseWave;
+    if (intensity > 0.01) {
+      const cx = view.width / 2;
+      const cy = view.height / 2;
+      const outerR = Math.hypot(cx, cy);
+      const innerR = Math.min(cx, cy) * 0.68;
+      const edgeAlpha = (visualSettings.reduceFlicker ? 0.16 : 0.34) * intensity;
+      ctx.save();
+      const vig = ctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
+      vig.addColorStop(0, 'rgba(255, 30, 100, 0)');
+      vig.addColorStop(0.72, `rgba(255, 30, 100, ${(edgeAlpha * 0.28).toFixed(3)})`);
+      vig.addColorStop(1, `rgba(255, 30, 100, ${edgeAlpha.toFixed(3)})`);
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, view.width, view.height);
+
+      // Subtle neon corner warning brackets at viewport corners
+      const pad = 12;
+      const len = Math.max(18, Math.min(36, Math.min(view.width, view.height) * 0.055));
+      ctx.strokeStyle = `rgba(255, 70, 140, ${(intensity * (visualSettings.reduceFlicker ? 0.45 : 0.82)).toFixed(3)})`;
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      // Top-left
+      ctx.moveTo(pad, pad + len); ctx.lineTo(pad, pad); ctx.lineTo(pad + len, pad);
+      // Top-right
+      ctx.moveTo(view.width - pad - len, pad); ctx.lineTo(view.width - pad, pad); ctx.lineTo(view.width - pad, pad + len);
+      // Bottom-left
+      ctx.moveTo(pad, view.height - pad - len); ctx.lineTo(pad, view.height - pad); ctx.lineTo(pad + len, view.height - pad);
+      // Bottom-right
+      ctx.moveTo(view.width - pad - len, view.height - pad); ctx.lineTo(view.width - pad, view.height - pad); ctx.lineTo(view.width - pad, view.height - pad - len);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
 
   if (visualSettings.reduceFlicker) {
     flashAlpha = 0;

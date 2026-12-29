@@ -256,6 +256,14 @@ html, body {
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease, color 0.2s ease;
+}
+
+#hud-timer.sudden {
+  color: #ffdf55;
+  background: rgba(68, 12, 38, 0.88);
+  border-color: rgba(255, 55, 130, 0.88);
+  box-shadow: 0 0 12px rgba(255, 46, 151, 0.42);
 }
 
 #hud-ping {
@@ -298,6 +306,7 @@ html, body {
 
 /* Reduce Screen Flicker / Low-Flash Mode */
 html.reduce-flicker #banner,
+html.reduce-flicker #sudden-alert,
 html.reduce-flicker .kill-item,
 html.reduce-flicker .rotate-phone-icon {
   animation: none !important;
@@ -307,8 +316,10 @@ html.reduce-flicker #banner {
   text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
 }
 
-html.reduce-flicker #banner.sudden {
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
+html.reduce-flicker #sudden-alert,
+html.reduce-flicker #hud-timer.sudden {
+  box-shadow: none;
+  text-shadow: none;
 }
 
 html.reduce-flicker .hud-card.me,
@@ -337,10 +348,65 @@ html.reduce-flicker .act-parry {
   animation: popIn 0.28s ease-out;
 }
 
-#banner.sudden {
-  font-size: clamp(22px, 5vw, 48px);
+#sudden-alert {
+  position: absolute;
+  top: var(--sudden-alert-top, 70px);
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 20px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 16px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(36, 8, 26, 0.88), rgba(76, 12, 44, 0.92), rgba(36, 8, 26, 0.88));
+  border: 1.5px solid rgba(255, 58, 136, 0.88);
+  box-shadow: 0 0 18px rgba(255, 46, 151, 0.42), inset 0 0 10px rgba(255, 46, 151, 0.2);
+  font-size: clamp(11px, 1.9vw, 15px);
+  line-height: 1.1;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 15;
+  animation: suddenSlideIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+#sudden-alert.exiting {
+  animation: suddenSlideOut 0.26s ease-in forwards;
+}
+
+.sudden-alert-icon {
+  font-size: 1.05em;
+  line-height: 1;
+}
+
+.sudden-alert-title {
   color: #ffdf55;
-  text-shadow: 0 0 22px #ff2e97, 0 0 40px #ff2e97;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  text-shadow: 0 0 12px rgba(255, 46, 151, 0.8);
+}
+
+.sudden-alert-sep {
+  color: rgba(255, 130, 185, 0.78);
+  font-weight: 700;
+}
+
+.sudden-alert-sub {
+  color: #ffe3f0;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  font-size: 0.88em;
+}
+
+@keyframes suddenSlideIn {
+  0% { transform: translate(-50%, -14px) scale(0.94); opacity: 0; }
+  100% { transform: translate(-50%, 0) scale(1); opacity: 1; }
+}
+
+@keyframes suddenSlideOut {
+  0% { transform: translate(-50%, 0) scale(1); opacity: 1; }
+  100% { transform: translate(-50%, -10px) scale(0.97); opacity: 0; }
 }
 
 @keyframes popIn {
@@ -1591,6 +1657,11 @@ kbd {
   #kill-feed {
     top: 56px;
   }
+  #sudden-alert {
+    gap: 5px;
+    padding: 4px 11px;
+    font-size: 11px;
+  }
 }
 
 /* ================= NARROW PORTRAIT PHONES (360px - 520px) ================= */
@@ -1788,6 +1859,11 @@ kbd {
   #kill-feed {
     top: 38px;
     max-width: min(240px, 44vw);
+  }
+  #sudden-alert {
+    gap: 5px;
+    padding: 3px 10px;
+    font-size: 10.5px;
   }
   .kill-item {
     padding: 3px 7px;

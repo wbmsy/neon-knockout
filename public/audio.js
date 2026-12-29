@@ -160,6 +160,49 @@ export class SoundEngine {
     this.ko();
   }
 
+  suddenDeath() {
+    if (!this._ready()) return;
+    const t = this.ctx.currentTime;
+
+    // Deep sub-bass impact drop to signal phase shift
+    const sub = this.ctx.createOscillator();
+    const subGain = this.ctx.createGain();
+    sub.type = 'triangle';
+    sub.frequency.setValueAtTime(145, t);
+    sub.frequency.exponentialRampToValueAtTime(42, t + 0.42);
+    subGain.gain.setValueAtTime(0.32, t);
+    subGain.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+    sub.connect(subGain);
+    subGain.connect(this.ctx.destination);
+    sub.start(t);
+    sub.stop(t + 0.47);
+
+    // Dual urgent neon warning pulses (distinct from KO explosion)
+    [0, 0.21].forEach((delay, idx) => {
+      const osc = this.ctx.createOscillator();
+      const filter = this.ctx.createBiquadFilter();
+      const gain = this.ctx.createGain();
+      const baseFreq = idx === 0 ? 520 : 620;
+      const peakFreq = idx === 0 ? 780 : 940;
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(baseFreq, t + delay);
+      osc.frequency.exponentialRampToValueAtTime(peakFreq, t + delay + 0.14);
+
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(2200, t + delay);
+      filter.frequency.exponentialRampToValueAtTime(900, t + delay + 0.17);
+
+      gain.gain.setValueAtTime(0.15, t + delay);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.18);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t + delay);
+      osc.stop(t + delay + 0.2);
+    });
+  }
+
   railgun() {
     if (!this._ready()) return;
     const t = this.ctx.currentTime;
