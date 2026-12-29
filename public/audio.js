@@ -160,6 +160,70 @@ export class SoundEngine {
     this.ko();
   }
 
+  railgun() {
+    if (!this._ready()) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(1480, t);
+    osc.frequency.exponentialRampToValueAtTime(110, t + 0.28);
+    gain.gain.setValueAtTime(0.24, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.32);
+
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this._noiseBuffer(0.18);
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(2200, t);
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.22, t);
+    nGain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(this.ctx.destination);
+    noise.start(t);
+  }
+
+  blaster() {
+    if (!this._ready()) return;
+    const t = this.ctx.currentTime;
+    [0, 0.035, 0.07].forEach((delay, idx) => {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(760 + idx * 120, t + delay);
+      osc.frequency.exponentialRampToValueAtTime(190, t + delay + 0.11);
+      gain.gain.setValueAtTime(0.16, t + delay);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.12);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t + delay);
+      osc.stop(t + delay + 0.13);
+    });
+  }
+
+  boomerang() {
+    if (!this._ready()) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(360, t);
+    osc.frequency.exponentialRampToValueAtTime(740, t + 0.08);
+    osc.frequency.exponentialRampToValueAtTime(280, t + 0.22);
+    gain.gain.setValueAtTime(0.18, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.25);
+  }
+
   pickup() {
     if (!this._ready()) return;
     const t = this.ctx.currentTime;

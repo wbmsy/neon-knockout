@@ -3,44 +3,70 @@ import { VisualSettings } from './visualSettings.js';
 import { P2PTransport, normalizeRoomCode, generateRandomRoomCode } from './p2p.js';
 import { generateQrSvg } from './lib/qr.mjs';
 
-const ARENA_W = 1200;
-const ARENA_H = 800;
+const ARENA_W = 1600;
+const ARENA_H = 1040;
 const CX = ARENA_W / 2;
 const CY = ARENA_H / 2;
 
 const ITEM_META = {
-  overdrive: { label: '⚡', name: 'OVERDRIVE', color: '#ffe600' },
-  bomb: { label: '💣', name: 'PLASMA BOMB', color: '#ff5533' },
-  shield: { label: '🛡️', name: 'AURA SHIELD', color: '#55d6ff' },
-  shockwave: { label: '🌀', name: 'SHOCKWAVE', color: '#c066ff' },
-  repair: { label: '💚', name: 'REPAIR -40%', color: '#44ff88' },
+  overdrive: { label: '⚡', name: 'OVERDRIVE', color: '#ffe600', ranged: false },
+  bomb: { label: '💣', name: 'PLASMA BOMB', color: '#ff5533', ranged: true },
+  railgun: { label: '🔫', name: 'RAILGUN (1発)', color: '#00f5d4', ranged: true },
+  scatter: { label: '🔱', name: 'TRIPLE SHOT (1発)', color: '#ff55cc', ranged: true },
+  boomerang: { label: '🪃', name: 'BOOMERANG (1発)', color: '#38ff9c', ranged: true },
+  shield: { label: '🛡️', name: 'AURA SHIELD', color: '#55d6ff', ranged: false },
+  shockwave: { label: '🌀', name: 'SHOCKWAVE', color: '#c066ff', ranged: false },
+  repair: { label: '💚', name: 'REPAIR -40%', color: '#44ff88', ranged: false },
 };
 
 const STAGE_GEOM = {
   ring: {
-    baseRadius: 345,
+    baseRadius: 465,
     bumpers: [
-      { x: CX - 190, y: CY - 155, r: 24 },
-      { x: CX + 190, y: CY - 155, r: 24 },
-      { x: CX - 190, y: CY + 155, r: 24 },
-      { x: CX + 190, y: CY + 155, r: 24 },
+      { x: CX - 250, y: CY - 200, r: 28 },
+      { x: CX + 250, y: CY - 200, r: 28 },
+      { x: CX - 250, y: CY + 200, r: 28 },
+      { x: CX + 250, y: CY + 200, r: 28 },
     ],
   },
   cross: {
-    armHalfW: 165,
-    armHalfL: 355,
+    armHalfW: 215,
+    armHalfL: 475,
     boostPads: [
-      { x: CX - 235, y: CY, r: 34, dx: 1, dy: 0 },
-      { x: CX + 235, y: CY, r: 34, dx: -1, dy: 0 },
-      { x: CX, y: CY - 235, r: 34, dx: 0, dy: 1 },
-      { x: CX, y: CY + 235, r: 34, dx: 0, dy: -1 },
+      { x: CX - 320, y: CY, r: 38, dx: 1, dy: 0 },
+      { x: CX + 320, y: CY, r: 38, dx: -1, dy: 0 },
+      { x: CX, y: CY - 320, r: 38, dx: 0, dy: 1 },
+      { x: CX, y: CY + 320, r: 38, dx: 0, dy: -1 },
     ],
   },
   ice: {
-    baseRadius: 350,
-    core: { x: CX, y: CY, r: 42 },
+    baseRadius: 470,
+    core: { x: CX, y: CY, r: 48 },
   },
 };
+
+// Precomputed deterministic ambient particles & crystalline ice facets (zero per-frame allocations)
+const AMBIENT_MOTES = Array.from({ length: 48 }, (_, i) => {
+  const s1 = Math.sin(i * 12.9898) * 43758.5453;
+  const s2 = Math.sin((i + 17) * 78.233) * 24634.6345;
+  const s3 = Math.sin((i + 31) * 39.425) * 19531.1234;
+  return {
+    u: s1 - Math.floor(s1),
+    v: s2 - Math.floor(s2),
+    r: 1.1 + (s3 - Math.floor(s3)) * 2.1,
+    speed: 0.008 + ((i % 7) * 0.003),
+    phase: i * 1.17,
+  };
+});
+
+const ICE_FACETS = [
+  [[-360, -180], [-190, -290], [-110, -130], [-250, -50]],
+  [[140, -320], [340, -170], [220, -40], [95, -145]],
+  [[-330, 120], [-160, 75], [-100, 260], [-270, 290]],
+  [[155, 90], [360, 130], [280, 290], [105, 235]],
+  [[-120, -390], [115, -390], [70, -240], [-75, -240]],
+  [[-115, 390], [115, 390], [75, 245], [-70, 245]],
+];
 
 // DOM references
 const appEl = document.getElementById('app');
@@ -171,6 +197,7 @@ const smoothPlayers = new Map(); // id -> { x, y, a, trail: [] }
 const particles = [];
 const slashes = [];
 const shockwaves = [];
+const laserBeams = [];
 const floatTexts = [];
 const bumperFlash = new Map();
 let screenShake = 0;
@@ -296,6 +323,7 @@ function sanitizeStateMessage(msg) {
       overdrive: Boolean(p?.overdrive),
       shield: Boolean(p?.shield),
       bomb: Boolean(p?.bomb),
+      weapon: p?.weapon ? safeText(p.weapon, 24) : (p?.bomb ? 'bomb' : null),
     }))
     : [];
   const items = Array.isArray(msg.items)
@@ -307,10 +335,14 @@ function sanitizeStateMessage(msg) {
     }))
     : [];
   const projectiles = Array.isArray(msg.projectiles)
-    ? msg.projectiles.slice(0, 32).map((pr) => ({
+    ? msg.projectiles.slice(0, 40).map((pr) => ({
       id: safeInt(pr?.id, 0, 10000000, 0),
+      type: safeText(pr?.type, 24, 'bomb'),
       x: safeFloat(pr?.x, -5000, 5000, CX),
       y: safeFloat(pr?.y, -5000, 5000, CY),
+      vx: safeFloat(pr?.vx, -5000, 5000, 0),
+      vy: safeFloat(pr?.vy, -5000, 5000, 0),
+      color: sanitizeHexColor(pr?.color, '#ff6622'),
     }))
     : [];
   const events = Array.isArray(msg.events) ? msg.events.slice(0, 32) : [];
@@ -1112,7 +1144,7 @@ function updateHud() {
   // Only rebuild HUD DOM when player scores/stocks/buffs actually change (avoids 30Hz DOM thrashing!)
   let sig = `${maxStocks}|${myId}|${gameState.players.length}`;
   for (const p of gameState.players) {
-    sig += `|${p.id}:${p.dmg}:${p.stocks}:${p.overdrive ? 1 : 0}${p.shield ? 1 : 0}${p.bomb ? 1 : 0}:${p.name}`;
+    sig += `|${p.id}:${p.dmg}:${p.stocks}:${p.overdrive ? 1 : 0}${p.shield ? 1 : 0}${p.weapon || ''}:${p.name}`;
   }
   if (sig !== lastHudPlayersSig) {
     lastHudPlayersSig = sig;
@@ -1133,7 +1165,8 @@ function updateHud() {
       nameEl.textContent = p.name;
       const buffsEl = document.createElement('span');
       buffsEl.className = 'hud-buffs';
-      buffsEl.textContent = (p.overdrive ? '⚡' : '') + (p.shield ? '🛡️' : '') + (p.bomb ? '💣' : '');
+      const weaponIcon = p.weapon && ITEM_META[p.weapon] ? ITEM_META[p.weapon].label : '';
+      buffsEl.textContent = (p.overdrive ? '⚡' : '') + (p.shield ? '🛡️' : '') + weaponIcon;
       top.append(nameEl, buffsEl);
 
       const mid = document.createElement('div');
@@ -1840,6 +1873,43 @@ function handleGameEvent(ev) {
       }
       spawnParticles(ev.x, ev.y, '#ffaa33', 34, 120, 520, 3, 8, 0.55);
       break;
+    case 'throwBomb':
+      sound.dash();
+      spawnParticles(ev.x, ev.y, ev.color, 8, 60, 180, 2, 4, 0.25);
+      break;
+    case 'laser': {
+      const x1 = safeFloat(ev.x1, -5000, 5000, CX);
+      const y1 = safeFloat(ev.y1, -5000, 5000, CY);
+      const x2 = safeFloat(ev.x2, -5000, 5000, CX);
+      const y2 = safeFloat(ev.y2, -5000, 5000, CY);
+      const col = sanitizeHexColor(ev.color, '#00f5d4');
+      sound.railgun();
+      triggerShake(16);
+      triggerFlash(0.14, col);
+      if (ev.attackerId === myId) vibrate([25, 15, 40]);
+      if (laserBeams.length < 16) {
+        laserBeams.push({ x1, y1, x2, y2, color: col, life: 0.36, maxLife: 0.36 });
+      }
+      if (shockwaves.length < 30) {
+        shockwaves.push({ x: x1, y: y1, r: 8, maxR: 70, color: col, life: 0.25, maxLife: 0.25 });
+      }
+      spawnParticles(x1, y1, col, 18, 120, 380, 2, 5, 0.35);
+      spawnParticles(x1, y1, '#ffffff', 8, 80, 240, 2, 4, 0.25);
+      break;
+    }
+    case 'blaster': {
+      const col = sanitizeHexColor(ev.color, '#ff55cc');
+      sound.blaster();
+      triggerShake(7);
+      spawnParticles(ev.x, ev.y, col, 14, 90, 280, 2, 4.5, 0.28);
+      break;
+    }
+    case 'throwBoomerang': {
+      const col = sanitizeHexColor(ev.color, '#38ff9c');
+      sound.boomerang();
+      spawnParticles(ev.x, ev.y, col, 12, 80, 240, 2, 4.5, 0.28);
+      break;
+    }
     case 'itemPickup': {
       sound.pickup();
       const meta = ITEM_META[ev.itemType];
@@ -1967,22 +2037,46 @@ function lerpAngle(a, b, t) {
 }
 
 function drawBackground(time) {
+  const stageId = (gameState && gameState.stageId) || (lobbyState && lobbyState.stageId) || 'ring';
+  const sudden = Boolean(gameState && gameState.suddenDeath);
+
   const grad = ctx.createRadialGradient(
-    view.width / 2, view.height / 2, 40,
-    view.width / 2, view.height / 2, Math.max(view.width, view.height) * 0.75
+    view.width / 2, view.height / 2, 30,
+    view.width / 2, view.height / 2, Math.max(view.width, view.height) * 0.78
   );
-  grad.addColorStop(0, '#0f1b38');
-  grad.addColorStop(0.55, '#091024');
-  grad.addColorStop(1, '#040712');
+  if (sudden) {
+    grad.addColorStop(0, '#2a102a');
+    grad.addColorStop(0.55, '#13091f');
+    grad.addColorStop(1, '#06030d');
+  } else if (stageId === 'ice') {
+    grad.addColorStop(0, '#0d2642');
+    grad.addColorStop(0.55, '#071429');
+    grad.addColorStop(1, '#030812');
+  } else if (stageId === 'cross') {
+    grad.addColorStop(0, '#1f103d');
+    grad.addColorStop(0.55, '#0d0924');
+    grad.addColorStop(1, '#050311');
+  } else {
+    grad.addColorStop(0, '#102046');
+    grad.addColorStop(0.55, '#081026');
+    grad.addColorStop(1, '#030611');
+  }
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, view.width, view.height);
 
-  // Subtle moving cyber grid in abyss
+  // Subtle dual-scale abyss cyber grid
+  const gridColor = sudden
+    ? 'rgba(255, 60, 120, 0.07)'
+    : stageId === 'ice'
+      ? 'rgba(110, 235, 255, 0.06)'
+      : stageId === 'cross'
+        ? 'rgba(200, 90, 255, 0.065)'
+        : 'rgba(0, 210, 255, 0.06)';
   ctx.save();
-  ctx.strokeStyle = 'rgba(0, 210, 255, 0.06)';
+  ctx.strokeStyle = gridColor;
   ctx.lineWidth = 1;
-  const gridSize = 48;
-  const shift = visualSettings.reduceFlicker ? 0 : (time * 18) % gridSize;
+  const gridSize = 44;
+  const shift = visualSettings.reduceFlicker ? 0 : (time * 16) % gridSize;
   ctx.beginPath();
   for (let x = shift; x < view.width; x += gridSize) {
     ctx.moveTo(x, 0);
@@ -1993,17 +2087,44 @@ function drawBackground(time) {
     ctx.lineTo(view.width, y);
   }
   ctx.stroke();
+
+  // Concentric atmospheric energy rings deep in the void
+  const ringAccent = sudden ? 'rgba(255,60,120,' : stageId === 'ice' ? 'rgba(100,235,255,' : stageId === 'cross' ? 'rgba(199,85,255,' : 'rgba(0,240,255,';
+  const maxR = Math.max(view.width, view.height) * 0.65;
+  for (let i = 0; i < 3; i++) {
+    const phase = visualSettings.reduceFlicker ? (i + 1) / 3.4 : ((time * 0.08 + i / 3) % 1);
+    const r = 90 + phase * maxR;
+    ctx.beginPath();
+    ctx.arc(view.width / 2, view.height / 2, r, 0, Math.PI * 2);
+    ctx.strokeStyle = `${ringAccent}${(1 - phase) * 0.085})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  // Drifting starfield / cyber data motes
+  const moteColor = stageId === 'ice' ? '#a8f6ff' : stageId === 'cross' ? '#e0a6ff' : '#80eaff';
+  ctx.fillStyle = moteColor;
+  for (const m of AMBIENT_MOTES) {
+    const driftY = visualSettings.reduceFlicker ? m.v : ((m.v - time * m.speed) % 1 + 1) % 1;
+    const x = m.u * view.width;
+    const y = driftY * view.height;
+    const tw = visualSettings.reduceFlicker ? 0.35 : 0.2 + 0.35 * (0.5 + 0.5 * Math.sin(time * 2.2 + m.phase));
+    ctx.globalAlpha = tw;
+    ctx.beginPath();
+    ctx.arc(x, y, m.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.restore();
 }
 
-function traceStagePath(stageId, shrink) {
+function traceStagePath(stageId, shrink, scaleOffset = 0) {
   ctx.beginPath();
   if (stageId === 'ring') {
-    const r = STAGE_GEOM.ring.baseRadius * shrink;
+    const r = Math.max(20, STAGE_GEOM.ring.baseRadius * shrink + scaleOffset);
     ctx.arc(CX, CY, r, 0, Math.PI * 2);
   } else if (stageId === 'cross') {
-    const w = STAGE_GEOM.cross.armHalfW * shrink;
-    const l = STAGE_GEOM.cross.armHalfL * shrink;
+    const w = Math.max(20, STAGE_GEOM.cross.armHalfW * shrink + scaleOffset);
+    const l = Math.max(20, STAGE_GEOM.cross.armHalfL * shrink + scaleOffset);
     ctx.moveTo(CX - w, CY - l);
     ctx.lineTo(CX + w, CY - l);
     ctx.lineTo(CX + w, CY - w);
@@ -2018,7 +2139,7 @@ function traceStagePath(stageId, shrink) {
     ctx.lineTo(CX - w, CY - w);
     ctx.closePath();
   } else if (stageId === 'ice') {
-    const r = STAGE_GEOM.ice.baseRadius * shrink;
+    const r = Math.max(20, STAGE_GEOM.ice.baseRadius * shrink + scaleOffset);
     const cut = r * (Math.SQRT2 - 1);
     const pts = [
       [CX - cut, CY - r], [CX + cut, CY - r],
@@ -2036,94 +2157,283 @@ function drawStage(time) {
   const stageId = (gameState && gameState.stageId) || (lobbyState && lobbyState.stageId) || 'ring';
   const shrink = (gameState && gameState.shrink) || 1.0;
   const sudden = Boolean(gameState && gameState.suddenDeath);
-
-  // Ghost outline of original full arena when shrinking
-  if (shrink < 0.995) {
-    ctx.save();
-    traceStagePath(stageId, 1.0);
-    ctx.strokeStyle = 'rgba(255, 50, 100, 0.25)';
-    ctx.setLineDash([10, 10]);
-    ctx.lineWidth = 3;
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  // Stage platform shadow / depth
-  ctx.save();
-  ctx.translate(0, 14);
-  traceStagePath(stageId, shrink);
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
-  ctx.fill();
-  ctx.restore();
-
-  // Main stage fill + clipped grid
-  ctx.save();
-  traceStagePath(stageId, shrink);
-  const floorGrad = ctx.createRadialGradient(CX, CY, 30, CX, CY, 380);
-  if (stageId === 'ice') {
-    floorGrad.addColorStop(0, '#17385c');
-    floorGrad.addColorStop(1, '#0d2240');
-  } else if (stageId === 'cross') {
-    floorGrad.addColorStop(0, '#231642');
-    floorGrad.addColorStop(1, '#120c28');
-  } else {
-    floorGrad.addColorStop(0, '#16254c');
-    floorGrad.addColorStop(1, '#0c152e');
-  }
-  ctx.fillStyle = floorGrad;
-  ctx.fill();
-
-  ctx.clip();
-  // Stage floor grid
-  ctx.strokeStyle = stageId === 'ice' ? 'rgba(130, 230, 255, 0.14)' : 'rgba(0, 240, 255, 0.1)';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  for (let x = CX - 400; x <= CX + 400; x += 50) {
-    ctx.moveTo(x, CY - 400);
-    ctx.lineTo(x, CY + 400);
-  }
-  for (let y = CY - 400; y <= CY + 400; y += 50) {
-    ctx.moveTo(CX - 400, y);
-    ctx.lineTo(CX + 400, y);
-  }
-  ctx.stroke();
-
-  // Center emblem
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(CX, CY, 62, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.restore();
-
-  // Glowing neon rim
-  ctx.save();
-  traceStagePath(stageId, shrink);
   const pulse = visualSettings.getRimPulse(time, sudden);
   const rimColor = sudden
-    ? `rgba(255, 45, 110, ${0.75 + 0.25 * pulse})`
+    ? `rgba(255, 45, 110, ${0.78 + 0.22 * pulse})`
     : stageId === 'ice'
       ? '#66eeff'
       : stageId === 'cross'
         ? '#c755ff'
         : '#00f0ff';
-  ctx.strokeStyle = rimColor;
-  ctx.lineWidth = sudden ? 6 : 4.5;
-  ctx.shadowColor = rimColor;
-  ctx.shadowBlur = visualSettings.scaleGlow(sudden ? 24 : 16);
+
+  // Ghost outline of original full arena when shrinking
+  if (shrink < 0.995) {
+    ctx.save();
+    traceStagePath(stageId, 1.0);
+    ctx.strokeStyle = 'rgba(255, 50, 100, 0.24)';
+    ctx.setLineDash([12, 10]);
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Deep abyss drop shadow beneath the floating battle deck
+  ctx.save();
+  ctx.translate(0, 34);
+  traceStagePath(stageId, shrink, 8);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+  ctx.fill();
+  ctx.restore();
+
+  // 3D floating metallic underside hull & lower energy conduit rim
+  ctx.save();
+  ctx.translate(0, 20);
+  traceStagePath(stageId, shrink);
+  ctx.fillStyle = stageId === 'ice' ? '#07182c' : stageId === 'cross' ? '#130928' : '#081229';
+  ctx.fill();
+  ctx.strokeStyle = sudden ? 'rgba(255, 45, 110, 0.45)' : stageId === 'ice' ? 'rgba(102, 238, 255, 0.35)' : stageId === 'cross' ? 'rgba(199, 85, 255, 0.35)' : 'rgba(0, 240, 255, 0.35)';
+  ctx.lineWidth = 2.5;
   ctx.stroke();
   ctx.restore();
 
-  // Stage-specific features
+  // Intermediate bevel chassis layer
+  ctx.save();
+  ctx.translate(0, 10);
+  traceStagePath(stageId, shrink);
+  ctx.fillStyle = stageId === 'ice' ? '#0b223d' : stageId === 'cross' ? '#1a0e36' : '#0d1b3a';
+  ctx.fill();
+  ctx.restore();
+
+  // Main stage deck surface + clipped bespoke architecture
+  ctx.save();
+  traceStagePath(stageId, shrink);
+  const floorGrad = ctx.createRadialGradient(CX, CY, 35, CX, CY, 520 * shrink);
+  if (stageId === 'ice') {
+    floorGrad.addColorStop(0, '#1e4b75');
+    floorGrad.addColorStop(0.55, '#123052');
+    floorGrad.addColorStop(1, '#091b33');
+  } else if (stageId === 'cross') {
+    floorGrad.addColorStop(0, '#2c1a54');
+    floorGrad.addColorStop(0.55, '#1a1038');
+    floorGrad.addColorStop(1, '#0f0822');
+  } else {
+    floorGrad.addColorStop(0, '#1b2f5e');
+    floorGrad.addColorStop(0.55, '#111e40');
+    floorGrad.addColorStop(1, '#0a1228');
+  }
+  ctx.fillStyle = floorGrad;
+  ctx.fill();
+
+  ctx.clip();
+
+  // Stage floor precision grid
+  ctx.strokeStyle = stageId === 'ice' ? 'rgba(145, 238, 255, 0.11)' : stageId === 'cross' ? 'rgba(205, 110, 255, 0.10)' : 'rgba(0, 240, 255, 0.09)';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  for (let x = CX - 520; x <= CX + 520; x += 52) {
+    ctx.moveTo(x, CY - 520);
+    ctx.lineTo(x, CY + 520);
+  }
+  for (let y = CY - 520; y <= CY + 520; y += 52) {
+    ctx.moveTo(CX - 520, y);
+    ctx.lineTo(CX + 520, y);
+  }
+  ctx.stroke();
+
+  // Bespoke deck decorations per stage
+  if (stageId === 'ring') {
+    const r = STAGE_GEOM.ring.baseRadius * shrink;
+    // 8 radial cyber stadium sector spokes
+    ctx.strokeStyle = 'rgba(0, 240, 255, 0.12)';
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i < 8; i++) {
+      const ang = (i * Math.PI) / 4;
+      ctx.beginPath();
+      ctx.moveTo(CX + Math.cos(ang) * 95, CY + Math.sin(ang) * 95);
+      ctx.lineTo(CX + Math.cos(ang) * (r - 22), CY + Math.sin(ang) * (r - 22));
+      ctx.stroke();
+    }
+    // Concentric stadium distance rings
+    for (const frac of [0.42, 0.74]) {
+      ctx.beginPath();
+      ctx.arc(CX, CY, r * frac, 0, Math.PI * 2);
+      ctx.strokeStyle = frac > 0.7 ? 'rgba(0, 240, 255, 0.18)' : 'rgba(0, 240, 255, 0.11)';
+      ctx.setLineDash(frac > 0.7 ? [14, 10] : []);
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Rotating holographic center stadium compass emblem
+    const rot = visualSettings.reduceFlicker ? 0 : time * 0.25;
+    ctx.save();
+    ctx.translate(CX, CY);
+    ctx.rotate(rot);
+    ctx.strokeStyle = 'rgba(0, 240, 255, 0.28)';
+    ctx.lineWidth = 2.5;
+    for (let i = 0; i < 4; i++) {
+      const a0 = i * (Math.PI / 2) + 0.18;
+      ctx.beginPath();
+      ctx.arc(0, 0, 86, a0, a0 + Math.PI / 2 - 0.36);
+      ctx.stroke();
+    }
+    ctx.rotate(-rot * 1.8);
+    ctx.strokeStyle = 'rgba(255, 46, 151, 0.26)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = (i * Math.PI) / 3;
+      const hx = Math.cos(a) * 52;
+      const hy = Math.sin(a) * 52;
+      if (i === 0) ctx.moveTo(hx, hy);
+      else ctx.lineTo(hx, hy);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  } else if (stageId === 'cross') {
+    const w = STAGE_GEOM.cross.armHalfW * shrink;
+    const l = STAGE_GEOM.cross.armHalfL * shrink;
+    // Illuminated central runway tracks along all 4 arms
+    ctx.fillStyle = 'rgba(199, 85, 255, 0.08)';
+    ctx.fillRect(CX - l, CY - 46, l * 2, 92);
+    ctx.fillRect(CX - 46, CY - l, 92, l * 2);
+
+    ctx.strokeStyle = 'rgba(0, 240, 255, 0.22)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(CX - l + 24, CY - 46); ctx.lineTo(CX + l - 24, CY - 46);
+    ctx.moveTo(CX - l + 24, CY + 46); ctx.lineTo(CX + l - 24, CY + 46);
+    ctx.moveTo(CX - 46, CY - l + 24); ctx.lineTo(CX - 46, CY + l - 24);
+    ctx.moveTo(CX + 46, CY - l + 24); ctx.lineTo(CX + 46, CY + l - 24);
+    ctx.stroke();
+
+    // Octagonal central junction hub
+    const hubR = Math.min(110, w * 0.54);
+    const hc = hubR * (Math.SQRT2 - 1);
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(CX - hc, CY - hubR); ctx.lineTo(CX + hc, CY - hubR);
+    ctx.lineTo(CX + hubR, CY - hc); ctx.lineTo(CX + hubR, CY + hc);
+    ctx.lineTo(CX + hc, CY + hubR); ctx.lineTo(CX - hc, CY + hubR);
+    ctx.lineTo(CX - hubR, CY + hc); ctx.lineTo(CX - hubR, CY - hc);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(15, 10, 38, 0.55)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(199, 85, 255, 0.42)';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Inner corner structural brackets at the 4 concave corners
+    ctx.strokeStyle = 'rgba(255, 174, 0, 0.45)';
+    ctx.lineWidth = 3.5;
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        const ix = CX + sx * w;
+        const iy = CY + sy * w;
+        ctx.beginPath();
+        ctx.moveTo(ix - sx * 24, iy);
+        ctx.lineTo(ix, iy);
+        ctx.lineTo(ix, iy - sy * 24);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  } else if (stageId === 'ice') {
+    const r = STAGE_GEOM.ice.baseRadius * shrink;
+    const warn = (gameState && gameState.pulseWarning) || 0;
+    // Translucent crystalline ice facets
+    ctx.save();
+    for (let i = 0; i < ICE_FACETS.length; i++) {
+      const poly = ICE_FACETS[i];
+      ctx.beginPath();
+      poly.forEach(([px, py], idx) => {
+        const fx = CX + px * shrink;
+        const fy = CY + py * shrink;
+        if (idx === 0) ctx.moveTo(fx, fy);
+        else ctx.lineTo(fx, fy);
+      });
+      ctx.closePath();
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(155, 240, 255, 0.065)' : 'rgba(90, 200, 255, 0.05)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(185, 248, 255, 0.14)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    // 8 radiant coolant conduit channels connecting octagon corners to central reactor
+    const cut = r * (Math.SQRT2 - 1);
+    const corners = [
+      [CX - cut, CY - r], [CX + cut, CY - r],
+      [CX + r, CY - cut], [CX + r, CY + cut],
+      [CX + cut, CY + r], [CX - cut, CY + r],
+      [CX - r, CY + cut], [CX - r, CY - cut],
+    ];
+    ctx.strokeStyle = `rgba(110, 242, 255, ${0.16 + warn * 0.55})`;
+    ctx.lineWidth = 2.5 + warn * 2.5;
+    for (const [vx, vy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(CX, CY);
+      ctx.lineTo(vx, vy);
+      ctx.stroke();
+    }
+    // Outer cryo-ring
+    ctx.beginPath();
+    ctx.arc(CX, CY, 290 * shrink, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(110, 242, 255, ${0.14 + warn * 0.35})`;
+    ctx.setLineDash([10, 10]);
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  // Inner edge warning trim (helps judge ring-out distance clearly!)
+  ctx.save();
+  traceStagePath(stageId, shrink, -18);
+  ctx.strokeStyle = sudden
+    ? `rgba(255, 65, 115, ${0.42 + 0.25 * pulse})`
+    : stageId === 'ice'
+      ? 'rgba(120, 240, 255, 0.22)'
+      : stageId === 'cross'
+        ? 'rgba(210, 110, 255, 0.22)'
+        : 'rgba(0, 240, 255, 0.22)';
+  ctx.setLineDash([16, 12]);
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.restore(); // end deck clip
+
+  // Glowing primary neon rim
+  ctx.save();
+  traceStagePath(stageId, shrink);
+  ctx.strokeStyle = rimColor;
+  ctx.lineWidth = sudden ? 6.5 : 5;
+  ctx.shadowColor = rimColor;
+  ctx.shadowBlur = visualSettings.scaleGlow(sudden ? 26 : 18);
+  ctx.stroke();
+  ctx.restore();
+
+  // Stage-specific interactive gimmicks (upgraded visuals!)
   if (stageId === 'ring') {
     for (const b of STAGE_GEOM.ring.bumpers) {
       const key = `${b.x},${b.y}`;
       const fl = bumperFlash.get(key) || 0;
       if (fl > 0) bumperFlash.set(key, Math.max(0, fl - 0.06));
       const bStyle = visualSettings.getBumperStyle(fl);
+      const rad = b.r + bStyle.radiusDelta;
       ctx.save();
+      ctx.translate(b.x, b.y);
+      // Outer shock absorber halo
       ctx.beginPath();
-      ctx.arc(b.x, b.y, b.r + bStyle.radiusDelta, 0, Math.PI * 2);
+      ctx.arc(0, 0, rad + 7, 0, Math.PI * 2);
+      ctx.strokeStyle = fl > 0 ? 'rgba(255, 240, 120, 0.65)' : 'rgba(0, 240, 255, 0.25)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // Main mechanical pylon body
+      ctx.beginPath();
+      ctx.arc(0, 0, rad, 0, Math.PI * 2);
       ctx.fillStyle = bStyle.fillStyle;
       ctx.fill();
       ctx.lineWidth = 4;
@@ -2131,6 +2441,12 @@ function drawStage(time) {
       ctx.shadowColor = '#00f0ff';
       ctx.shadowBlur = bStyle.shadowBlur;
       ctx.stroke();
+      // Inner glowing energy capacitor core
+      ctx.shadowBlur = 0;
+      ctx.beginPath();
+      ctx.arc(0, 0, rad * 0.42, 0, Math.PI * 2);
+      ctx.fillStyle = fl > 0 ? '#fff599' : '#66f7ff';
+      ctx.fill();
       ctx.restore();
     }
   } else if (stageId === 'cross') {
@@ -2138,24 +2454,40 @@ function drawStage(time) {
       ctx.save();
       ctx.translate(pad.x, pad.y);
       ctx.rotate(Math.atan2(pad.dy, pad.dx));
+      // Glowing accelerator pad base
+      const pg = ctx.createRadialGradient(0, 0, 4, 0, 0, pad.r);
+      pg.addColorStop(0, 'rgba(0, 240, 255, 0.32)');
+      pg.addColorStop(1, 'rgba(0, 180, 255, 0.06)');
       ctx.beginPath();
       ctx.arc(0, 0, pad.r, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(0, 240, 255, 0.14)';
+      ctx.fillStyle = pg;
       ctx.fill();
-      ctx.strokeStyle = 'rgba(0, 240, 255, 0.6)';
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(0, 240, 255, 0.78)';
+      ctx.lineWidth = 2.5;
       ctx.stroke();
 
-      // Animated chevrons (steady when reduceFlicker is active)
-      const shift = visualSettings.reduceFlicker ? 0 : ((time * 40) % 18) - 9;
-      ctx.strokeStyle = '#66ffff';
+      // Side accelerator rail arcs
+      ctx.strokeStyle = 'rgba(199, 85, 255, 0.7)';
       ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, pad.r + 5, -0.9, 0.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, pad.r + 5, Math.PI - 0.9, Math.PI + 0.9);
+      ctx.stroke();
+
+      // Animated directional chevrons (steady when reduceFlicker is active)
+      const shift = visualSettings.reduceFlicker ? 0 : ((time * 48) % 20) - 10;
+      ctx.strokeStyle = '#88ffff';
+      ctx.lineWidth = 3.2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       for (let i = -1; i <= 1; i++) {
-        const ox = i * 11 + shift * 0.5;
+        const ox = i * 13 + shift * 0.55;
         ctx.beginPath();
-        ctx.moveTo(ox - 6, -10);
-        ctx.lineTo(ox + 4, 0);
-        ctx.lineTo(ox - 6, 10);
+        ctx.moveTo(ox - 7, -12);
+        ctx.lineTo(ox + 5, 0);
+        ctx.lineTo(ox - 7, 12);
         ctx.stroke();
       }
       ctx.restore();
@@ -2166,26 +2498,50 @@ function drawStage(time) {
     if (warn > 0) {
       ctx.save();
       ctx.beginPath();
-      ctx.arc(core.x, core.y, 42 + warn * 178, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(100, 235, 255, ${0.18 + warn * 0.55})`;
-      ctx.lineWidth = 3;
-      ctx.setLineDash([8, 6]);
+      ctx.arc(core.x, core.y, core.r + warn * (290 - core.r), 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(110, 240, 255, ${0.2 + warn * 0.58})`;
+      ctx.lineWidth = 3.5;
+      ctx.setLineDash([10, 7]);
       ctx.stroke();
       ctx.restore();
     }
     const coreStyle = visualSettings.getIceCoreStyle(warn);
+    const spin = visualSettings.reduceFlicker ? 0 : time * (1.2 + warn * 4.5);
     ctx.save();
+    ctx.translate(core.x, core.y);
+    // Rotating containment turbine fins
+    ctx.save();
+    ctx.rotate(spin);
+    ctx.strokeStyle = warn > 0 ? '#ccfaff' : 'rgba(130, 240, 255, 0.65)';
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 6; i++) {
+      const a = (i * Math.PI) / 3;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * (core.r - 6), Math.sin(a) * (core.r - 6));
+      ctx.lineTo(Math.cos(a) * (core.r + 9), Math.sin(a) * (core.r + 9));
+      ctx.stroke();
+    }
+    ctx.restore();
+
     ctx.beginPath();
-    ctx.arc(core.x, core.y, core.r, 0, Math.PI * 2);
-    const cg = ctx.createRadialGradient(core.x, core.y, 4, core.x, core.y, core.r);
+    ctx.arc(0, 0, core.r, 0, Math.PI * 2);
+    const cg = ctx.createRadialGradient(0, 0, 5, 0, 0, core.r);
     cg.addColorStop(0, coreStyle.innerColor);
     cg.addColorStop(1, coreStyle.outerColor);
     ctx.fillStyle = cg;
     ctx.shadowColor = '#55e6ff';
     ctx.shadowBlur = coreStyle.shadowBlur;
     ctx.fill();
-    ctx.strokeStyle = '#c8fbff';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#d4fcff';
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    // Inner plasma heart ring
+    ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.arc(0, 0, core.r * 0.45, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.lineWidth = 2;
     ctx.stroke();
     ctx.restore();
   }
@@ -2194,21 +2550,42 @@ function drawStage(time) {
 function drawItems(time) {
   if (!gameState) return;
   for (const it of gameState.items || []) {
-    const meta = ITEM_META[it.type] || { label: '★', color: '#ffffff' };
+    const meta = ITEM_META[it.type] || { label: '★', color: '#ffffff', ranged: false };
     const bob = visualSettings.reduceFlicker ? 0 : Math.sin(time * 5 + it.id) * 4;
     const haloDelta = visualSettings.oscillate(time, 8, 2, 0);
     ctx.save();
     ctx.translate(it.x, it.y + bob);
-    // Pulsing glow halo (steady when reduceFlicker is active)
-    ctx.beginPath();
-    ctx.arc(0, 0, 21 + haloDelta, 0, Math.PI * 2);
-    ctx.fillStyle = meta.color + '28';
-    ctx.fill();
-    ctx.strokeStyle = meta.color;
-    ctx.lineWidth = 2.5;
-    ctx.shadowColor = meta.color;
-    ctx.shadowBlur = visualSettings.scaleGlow(14);
-    ctx.stroke();
+
+    if (meta.ranged) {
+      // Distinctive glowing diamond weapon crate frame for single-use ranged weapons!
+      const s = 23 + haloDelta;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(0, -s);
+      ctx.lineTo(s, 0);
+      ctx.lineTo(0, s);
+      ctx.lineTo(-s, 0);
+      ctx.closePath();
+      ctx.fillStyle = meta.color + '30';
+      ctx.fill();
+      ctx.strokeStyle = meta.color;
+      ctx.lineWidth = 2.8;
+      ctx.shadowColor = meta.color;
+      ctx.shadowBlur = visualSettings.scaleGlow(16);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      // Circular buff pedestal
+      ctx.beginPath();
+      ctx.arc(0, 0, 21 + haloDelta, 0, Math.PI * 2);
+      ctx.fillStyle = meta.color + '28';
+      ctx.fill();
+      ctx.strokeStyle = meta.color;
+      ctx.lineWidth = 2.5;
+      ctx.shadowColor = meta.color;
+      ctx.shadowBlur = visualSettings.scaleGlow(14);
+      ctx.stroke();
+    }
 
     ctx.shadowBlur = 0;
     ctx.font = '20px sans-serif';
@@ -2222,18 +2599,72 @@ function drawItems(time) {
 function drawProjectiles(time) {
   if (!gameState) return;
   for (const pr of gameState.projectiles || []) {
-    const pulse = 1 + visualSettings.oscillate(time, 24, 0.16, 0);
     ctx.save();
     ctx.translate(pr.x, pr.y);
-    ctx.beginPath();
-    ctx.arc(0, 0, 14 * pulse, 0, Math.PI * 2);
-    ctx.fillStyle = '#ff6622';
-    ctx.shadowColor = '#ff5500';
-    ctx.shadowBlur = visualSettings.scaleGlow(20);
-    ctx.fill();
-    ctx.strokeStyle = '#fff599';
-    ctx.lineWidth = 3;
-    ctx.stroke();
+
+    if (pr.type === 'bolt') {
+      const ang = Math.atan2(pr.vy || 0, pr.vx || 1);
+      ctx.rotate(ang);
+      // Glowing comet trail
+      const tg = ctx.createLinearGradient(-30, 0, 12, 0);
+      tg.addColorStop(0, 'rgba(255, 85, 204, 0)');
+      tg.addColorStop(1, pr.color || '#ff55cc');
+      ctx.strokeStyle = tg;
+      ctx.lineWidth = 8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-28, 0);
+      ctx.lineTo(6, 0);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.ellipse(3, 0, 11, 6, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.shadowColor = pr.color || '#ff55cc';
+      ctx.shadowBlur = visualSettings.scaleGlow(16);
+      ctx.fill();
+      ctx.strokeStyle = pr.color || '#ff55cc';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    } else if (pr.type === 'boomerang') {
+      const spin = visualSettings.reduceFlicker ? time * 4 : time * 18;
+      ctx.rotate(spin);
+      const col = pr.color || '#38ff9c';
+      // Spinning 3-blade neon chakram
+      ctx.shadowColor = col;
+      ctx.shadowBlur = visualSettings.scaleGlow(18);
+      for (let i = 0; i < 3; i++) {
+        ctx.save();
+        ctx.rotate((i * Math.PI * 2) / 3);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.quadraticCurveTo(14, -10, 20, -2);
+        ctx.quadraticCurveTo(10, 4, 0, 0);
+        ctx.fillStyle = col;
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.beginPath();
+      ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+    } else {
+      // Plasma Bomb
+      const pulse = 1 + visualSettings.oscillate(time, 24, 0.16, 0);
+      ctx.beginPath();
+      ctx.arc(0, 0, 14 * pulse, 0, Math.PI * 2);
+      ctx.fillStyle = '#ff6622';
+      ctx.shadowColor = '#ff5500';
+      ctx.shadowBlur = visualSettings.scaleGlow(20);
+      ctx.fill();
+      ctx.strokeStyle = '#fff599';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+
     ctx.restore();
   }
 }
@@ -2330,8 +2761,33 @@ function drawPlayers(time, dt) {
       ctx.restore();
     }
 
-    // Charge-up Smash aim cone & expanding ring
-    if (p.charge > 0.04) {
+    // Ranged weapon aim laser/sightline OR Charge-up Smash aim cone
+    if (p.weapon && ITEM_META[p.weapon]) {
+      const wMeta = ITEM_META[p.weapon];
+      const aiming = p.charge > 0.02;
+      const alpha = p.id === myId ? (aiming ? 0.85 : 0.42) : (aiming ? 0.5 : 0.2);
+      ctx.save();
+      ctx.rotate(sp.a);
+      ctx.strokeStyle = wMeta.color;
+      ctx.globalAlpha *= alpha;
+      ctx.setLineDash([10, 8]);
+      ctx.lineWidth = aiming ? 2.5 : 1.75;
+      if (p.weapon === 'scatter') {
+        for (const off of [-0.22, 0, 0.22]) {
+          ctx.beginPath();
+          ctx.moveTo(28, 0);
+          ctx.lineTo(Math.cos(off) * 260, Math.sin(off) * 260);
+          ctx.stroke();
+        }
+      } else {
+        const sightLen = p.weapon === 'railgun' ? 520 : p.weapon === 'boomerang' ? 320 : 250;
+        ctx.beginPath();
+        ctx.moveTo(28, 0);
+        ctx.lineTo(sightLen, 0);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (p.charge > 0.04) {
       const ratio = Math.min(1, p.charge / 1.05);
       const range = 74 + ratio * 34;
       const halfCone = 1.05 + ratio * 0.22;
@@ -2440,11 +2896,22 @@ function drawPlayers(time, dt) {
     ctx.fill();
     ctx.restore();
 
-    // Held bomb icon above head
-    if (p.bomb) {
-      ctx.font = '18px sans-serif';
+    // Held single-use ranged weapon badge above head
+    if (p.weapon && ITEM_META[p.weapon]) {
+      const wMeta = ITEM_META[p.weapon];
+      ctx.save();
+      ctx.fillStyle = 'rgba(8, 14, 30, 0.8)';
+      ctx.strokeStyle = wMeta.color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(0, -35, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = '15px sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('💣', 0, -32);
+      ctx.textBaseline = 'middle';
+      ctx.fillText(wMeta.label, 0, -34);
+      ctx.restore();
     }
 
     // Stun / Guard-broken stars
@@ -2463,7 +2930,7 @@ function drawPlayers(time, dt) {
     ctx.font = '700 13px sans-serif';
     ctx.textAlign = 'center';
     ctx.fillStyle = p.id === myId ? '#ffffff' : '#d6e4ff';
-    ctx.fillText(p.id === myId ? `▼ ${p.name}` : p.name, 0, -34 - (p.bomb ? 14 : 0));
+    ctx.fillText(p.id === myId ? `▼ ${p.name}` : p.name, 0, -34 - (p.weapon ? 20 : 0));
 
     ctx.font = '900 13px sans-serif';
     ctx.fillStyle = damageColor(p.dmg);
@@ -2501,6 +2968,34 @@ function drawPlayers(time, dt) {
 }
 
 function drawVfx(dt) {
+  // Railgun laser beams
+  for (let i = laserBeams.length - 1; i >= 0; i--) {
+    const b = laserBeams[i];
+    b.life -= dt;
+    if (b.life <= 0) {
+      laserBeams.splice(i, 1);
+      continue;
+    }
+    const alpha = b.life / b.maxLife;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = visualSettings.scaleAlpha(alpha, 0.78);
+    ctx.beginPath();
+    ctx.moveTo(b.x1, b.y1);
+    ctx.lineTo(b.x2, b.y2);
+    ctx.strokeStyle = b.color;
+    ctx.lineWidth = 22 * alpha + 4;
+    ctx.shadowColor = b.color;
+    ctx.shadowBlur = visualSettings.scaleGlow(28);
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 8 * alpha + 1.5;
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // Slash crescents
   for (let i = slashes.length - 1; i >= 0; i--) {
     const s = slashes[i];
