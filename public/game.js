@@ -1,6 +1,7 @@
 import { SoundEngine } from './audio.js';
 import { VisualSettings } from './visualSettings.js';
 import { P2PTransport, normalizeRoomCode, generateRandomRoomCode } from './p2p.js';
+import { PLAYER_COLORS } from './lib/gameEngine.mjs';
 import { generateQrSvg } from './lib/qr.mjs';
 
 const ARENA_W = 1600;
@@ -182,9 +183,11 @@ let suddenAlertTimer = null;
 let suddenAlertHideTimer = null;
 let pingMs = null;
 let lastStateReceivedAt = 0;
+let lastStateTick = -1;
 let lastHudTimerStr = '';
 let lastHudPlayersSig = '';
 const hudGuardFills = new Map(); // playerId -> HTMLElement
+const knownPlayerMeta = new Map(); // playerId -> { name, color, slot }
 
 // Viewport mapping (updated on resize)
 const view = { width: 1, height: 1, scale: 1, offsetX: 0, offsetY: 0 };
@@ -194,6 +197,11 @@ const keys = new Set();
 const touchInput = { mx: 0, my: 0, atk: false, dash: false, guard: false };
 const mouseInput = { active: false, atk: false, dash: false, aimAngle: null };
 let lastInputSent = '';
+let lastInputSentAt = 0;
+let lastInputActiveAt = 0;
+let inputSeq = 0;
+const P2P_INPUT_HEARTBEAT_MS = 120;
+const P2P_NEUTRAL_REPEAT_MS = 500;
 
 // Visual / Interpolation state
 const smoothPlayers = new Map(); // id -> { x, y, a, trail: [] }
@@ -345,37 +353,55 @@ function sanitizeLobbyMessage(msg) {
 function sanitizeStateMessage(msg) {
   const allowedPhases = new Set(['lobby', 'countdown', 'playing', 'result']);
   const phase = allowedPhases.has(msg.phase) ? msg.phase : 'playing';
+  const tick = typeof msg.t === 'number' && Number.isFinite(msg.t)
+    ? Math.max(0, Math.floor(msg.t))
+    : null;
   const players = Array.isArray(msg.players)
-    ? msg.players.slice(0, 16).map((p) => ({
-      id: safeText(p?.id, 48),
-      name: safeText(p?.name, 20, 'PLAYER'),
-      slot: safeInt(p?.slot, 0, 15, 0),
-      color: sanitizeColorObj(p?.color),
-      x: safeFloat(p?.x, -5000, 5000, CX),
-      y: safeFloat(p?.y, -5000, 5000, CY),
-      vx: safeFloat(p?.vx, -5000, 5000, 0),
-      vy: safeFloat(p?.vy, -5000, 5000, 0),
-      a: safeFloat(p?.a, -100, 100, 0),
-      alive: Boolean(p?.alive),
-      stocks: safeInt(p?.stocks, 0, 20, 0),
-      dmg: safeInt(p?.dmg, 0, 9999, 0),
-      kos: safeInt(p?.kos, 0, 999, 0),
-      dmgDealt: safeInt(p?.dmgDealt, 0, 999999, 0),
-      charge: safeFloat(p?.charge, 0, 5, 0),
-      dash: Boolean(p?.dash),
-      dashCd: safeFloat(p?.dashCd, 0, 10, 0),
-      invuln: Boolean(p?.invuln),
-      guard: Boolean(p?.guard),
-      parry: Boolean(p?.parry),
-      guardE: safeFloat(p?.guardE, 0, 1, 1),
-      guardCd: safeFloat(p?.guardCd, 0, 10, 0),
-      stun: Boolean(p?.stun),
-      guardBroken: Boolean(p?.guardBroken),
-      overdrive: Boolean(p?.overdrive),
-      shield: Boolean(p?.shield),
-      bomb: Boolean(p?.bomb),
-      weapon: p?.weapon ? safeText(p.weapon, 24) : (p?.bomb ? 'bomb' : null),
-    }))
+    ? msg.players.slice(0, 16).map((p) => {
+      const id = safeText(p?.id, 48);
+      const cached = knownPlayerMeta.get(id);
+      const slot = safeInt(p?.slot, 0, 15, cached?.slot ?? 0);
+      const paletteFallback = PLAYER_COLORS[slot % PLAYER_COLORS.length] || PLAYER_COLORS[0];
+      const name = p?.name
+        ? safeText(p.name, 20, 'PLAYER')
+        : (cached?.name || 'PLAYER');
+      const color = p?.color
+        ? sanitizeColorObj(p.color, paletteFallback.primary, paletteFallback.dark)
+        : sanitizeColorObj(cached?.color || paletteFallback, paletteFallback.primary, paletteFallback.dark);
+      if (id && (p?.name || p?.color || !cached)) {
+        knownPlayerMeta.set(id, { name, color, slot });
+      }
+      return {
+        id,
+        name,
+        slot,
+        color,
+        x: safeFloat(p?.x, -5000, 5000, CX),
+        y: safeFloat(p?.y, -5000, 5000, CY),
+        vx: safeFloat(p?.vx, -5000, 5000, 0),
+        vy: safeFloat(p?.vy, -5000, 5000, 0),
+        a: safeFloat(p?.a, -100, 100, 0),
+        alive: Boolean(p?.alive),
+        stocks: safeInt(p?.stocks, 0, 20, 0),
+        dmg: safeInt(p?.dmg, 0, 9999, 0),
+        kos: safeInt(p?.kos, 0, 999, 0),
+        dmgDealt: safeInt(p?.dmgDealt, 0, 999999, 0),
+        charge: safeFloat(p?.charge, 0, 5, 0),
+        dash: Boolean(p?.dash),
+        dashCd: safeFloat(p?.dashCd, 0, 10, 0),
+        invuln: Boolean(p?.invuln),
+        guard: Boolean(p?.guard),
+        parry: Boolean(p?.parry),
+        guardE: safeFloat(p?.guardE, 0, 1, 1),
+        guardCd: safeFloat(p?.guardCd, 0, 10, 0),
+        stun: Boolean(p?.stun),
+        guardBroken: Boolean(p?.guardBroken),
+        overdrive: Boolean(p?.overdrive),
+        shield: Boolean(p?.shield),
+        bomb: Boolean(p?.bomb),
+        weapon: p?.weapon ? safeText(p.weapon, 24) : (p?.bomb ? 'bomb' : null),
+      };
+    })
     : [];
   const items = Array.isArray(msg.items)
     ? msg.items.slice(0, 20).map((it) => ({
@@ -405,9 +431,10 @@ function sanitizeStateMessage(msg) {
     : [];
   return {
     type: 'state',
+    t: tick,
     phase,
-    hostId: msg.hostId ? safeText(msg.hostId, 48) : null,
-    stageId: safeText(msg.stageId, 24, 'ring'),
+    hostId: msg.hostId ? safeText(msg.hostId, 48) : (gameState?.hostId ?? lobbyState?.hostId ?? null),
+    stageId: msg.stageId ? safeText(msg.stageId, 24, 'ring') : (gameState?.stageId ?? lobbyState?.stageId ?? 'ring'),
     matchTime: safeFloat(msg.matchTime, 0, 86400, 0),
     shrink: safeFloat(msg.shrink, 0.2, 2.0, 1.0),
     suddenDeath: Boolean(msg.suddenDeath),
@@ -550,15 +577,47 @@ function handleIncomingMessage(msg) {
 
   if (msg.type === 'lobby') {
     lobbyState = sanitizeLobbyMessage(msg);
+    for (const p of lobbyState.players) {
+      if (p.id) {
+        knownPlayerMeta.set(p.id, { name: p.name, color: p.color, slot: p.slot });
+      }
+    }
     if (lobbyState.phase === 'lobby') {
+      lastStateTick = -1;
+      lastInputSent = '';
       switchPhase('lobby');
     }
     renderLobby();
     return;
   }
 
+  if (msg.type === 'events') {
+    if (Array.isArray(msg.events)) {
+      for (const e of msg.events.slice(0, 32)) handleGameEvent(e);
+    }
+    return;
+  }
+
   if (msg.type === 'state') {
-    gameState = sanitizeStateMessage(msg);
+    const nextState = sanitizeStateMessage(msg);
+    const hostChanged = Boolean(
+      gameState && nextState.hostId && gameState.hostId && nextState.hostId !== gameState.hostId
+    );
+    const phaseChanged = Boolean(gameState && nextState.phase !== gameState.phase);
+    if (hostChanged || (nextState.phase === 'countdown' && currentPhase !== 'countdown')) {
+      lastStateTick = -1;
+    }
+    if (nextState.t !== null && !phaseChanged && nextState.t < lastStateTick) {
+      // Ignore stale out-of-order UDP snapshot positions; still process any attached events
+      if (nextState.events && nextState.events.length > 0) {
+        for (const e of nextState.events) handleGameEvent(e);
+      }
+      return;
+    }
+    if (nextState.t !== null && nextState.t > lastStateTick) {
+      lastStateTick = nextState.t;
+    }
+    gameState = nextState;
     lastStateReceivedAt = performance.now();
     if (gameState.phase !== currentPhase) {
       switchPhase(gameState.phase);
@@ -589,11 +648,16 @@ function disconnectAll() {
   myReady = false;
   lobbyState = null;
   gameState = null;
+  lastStateTick = -1;
   lastHudTimerStr = '';
   lastHudPlayersSig = '';
   hudGuardFills.clear();
+  knownPlayerMeta.clear();
   smoothPlayers.clear();
   lastInputSent = '';
+  lastInputSentAt = 0;
+  lastInputActiveAt = 0;
+  inputSeq = 0;
 }
 
 function leaveRoomToEntry() {
@@ -1769,8 +1833,25 @@ function pumpInput() {
     aimAngle,
   };
   const sig = JSON.stringify(payload);
-  if (sig !== lastInputSent) {
+  const now = performance.now();
+  const isActive = payload.mx !== 0 || payload.my !== 0 || atk || dash || guard;
+  if (isActive) lastInputActiveAt = now;
+
+  const changed = sig !== lastInputSent;
+  // Over unreliable direct WebRTC (nk-rt), periodically repeat held/just-released input
+  // so a single lost UDP packet can never leave movement or buttons stuck.
+  const isDirectGuest = Boolean(
+    activeMode === 'p2p' && p2p && !p2p.isHost && p2p.hostPeerId && p2p._hasOpenDataChannel(p2p.hostPeerId)
+  );
+  const needsHeartbeat = !changed &&
+    isDirectGuest &&
+    (isActive || now - lastInputActiveAt < P2P_NEUTRAL_REPEAT_MS) &&
+    (now - lastInputSentAt >= P2P_INPUT_HEARTBEAT_MS);
+
+  if (changed || needsHeartbeat) {
     lastInputSent = sig;
+    lastInputSentAt = now;
+    payload.seq = ++inputSeq;
     send(payload);
   }
 }
@@ -2772,10 +2853,14 @@ function drawProjectiles(time) {
 function drawPlayers(time, dt) {
   if (!gameState) return;
 
-  // Smooth dead-reckoning between network snapshots (keeps 15Hz relay & 30Hz P2P silky at 60fps)
-  const sinceSnap = isHost()
+  // Smooth dead-reckoning between network snapshots (full linear up to 60ms,
+  // gently damped past 60ms so 1-3 dropped UDP packets don't cause an abrupt freeze)
+  const rawSinceSnap = isHost()
     ? 0
-    : Math.min(0.085, Math.max(0, (performance.now() - lastStateReceivedAt) / 1000));
+    : Math.max(0, (performance.now() - lastStateReceivedAt) / 1000);
+  const sinceSnap = rawSinceSnap <= 0.06
+    ? rawSinceSnap
+    : Math.min(0.125, 0.06 + (rawSinceSnap - 0.06) * 0.45);
 
   for (const p of gameState.players) {
     let sp = smoothPlayers.get(p.id);

@@ -35,12 +35,19 @@ const CLOCK_SKEW_SEC = 90;
 const DISCOVERY_TIMEOUT_MS = 1800;
 const DISCOVERY_PEER_GRACE_MS = 1000;
 const PRESENCE_INTERVAL_MS = 2800;
+const PRESENCE_MATCH_INTERVAL_MS = 20000;
 const SYNC_INTERVAL_MS = 900;
 const PEER_STALE_MS = 11500;
 const RTC_HANDSHAKE_TIMEOUT_MS = 8000;
 const RTC_RETRY_COOLDOWN_MS = 6000;
 const RTC_MAX_RETRIES = 3;
+const RTC_DISCONNECT_DEGRADE_MS = 1400;
+const RTC_DISCONNECT_CLOSE_MS = 4500;
+const RTC_MATCH_SILENCE_DEGRADE_MS = 2200;
+const RTC_IDLE_SILENCE_DEGRADE_MS = 6000;
+const MAX_RT_BUFFERED_BYTES = 16384;
 const RELAY_FALLBACK_TIMEOUT_MS = 4500;
+const RELAY_RATE_LIMIT_COOLDOWN_MS = 8000;
 const HOST_CLAIM_COOLDOWN_MS = 700;
 const RELAY_STATE_TICK_DIVISOR = 4; // 60Hz / 4 = 15Hz over relay fallback (vs 30Hz over direct WebRTC)
 const RELAY_INPUT_MIN_INTERVAL_MS = 65; // Cap continuous stick relay input to ~15Hz (buttons always instant)
@@ -307,6 +314,56 @@ function normalizeStrategy(strategy) {
   return P2P_STRATEGIES.includes(strategy) ? strategy : 'nostr';
 }
 
+/**
+ * Strip static metadata and default-falsy fields from routine in-match snapshots
+ * so WebRTC packets fit inside a single UDP MTU (~1200B) and relay traffic stays lean.
+ */
+function compactSnapshot(snap, { includeEvents = false } = {}) {
+  const out = {
+    type: 'state',
+    t: snap.t,
+    phase: snap.phase,
+    matchTime: snap.matchTime,
+    players: snap.players.map((p) => {
+      const cp = {
+        id: p.id,
+        slot: p.slot,
+        x: p.x,
+        y: p.y,
+        vx: p.vx,
+        vy: p.vy,
+        a: p.a,
+        stocks: p.stocks,
+        dmg: p.dmg,
+      };
+      if (p.alive) cp.alive = true;
+      if (p.invuln) cp.invuln = true;
+      if (p.stun) cp.stun = true;
+      if (p.charge > 0) cp.charge = p.charge;
+      if (p.dash) cp.dash = true;
+      if (p.dashCd > 0) cp.dashCd = p.dashCd;
+      if (p.guard) cp.guard = true;
+      if (p.parry) cp.parry = true;
+      if (p.guardE < 0.999) cp.guardE = p.guardE;
+      if (p.guardCd > 0) cp.guardCd = p.guardCd;
+      if (p.guardBroken) cp.guardBroken = true;
+      if (p.overdrive) cp.overdrive = true;
+      if (p.shield) cp.shield = true;
+      if (p.weapon) cp.weapon = p.weapon;
+      if (p.kos > 0) cp.kos = p.kos;
+      if (p.dmgDealt > 0) cp.dmgDealt = p.dmgDealt;
+      return cp;
+    }),
+  };
+  if (snap.shrink !== 1) out.shrink = snap.shrink;
+  if (snap.suddenDeath) out.suddenDeath = true;
+  if (snap.pulseWarning > 0) out.pulseWarning = snap.pulseWarning;
+  if (snap.items && snap.items.length > 0) out.items = snap.items;
+  if (snap.projectiles && snap.projectiles.length > 0) out.projectiles = snap.projectiles;
+  if (includeEvents && snap.events && snap.events.length > 0) out.events = snap.events;
+  return out;
+}
+
 // ================= DIRECT NOSTR RELAY BUS =================
 let cachedSchnorr = null;
 async function loadSchnorr() {
@@ -329,12 +386,13 @@ class NostrRelayBus {
     this.schnorr = null;
     this.secretKey = null;
     this.pubKeyHex = '';
-    this.conns = new Map(); // url -> { ws, subId, open, reconnectTimer, retryMs, openedAt }
+    this.conns = new Map(); // url -> { ws, subId, open, reconnectTimer, retryMs, openedAt, cooldownUntil }
     this.seenIds = new Set();
     this.peerPubkeys = new Map(); // peerId -> verified pubKeyHex
     this.pubkeyToPeer = new Map(); // pubKeyHex -> peerId
     this.closed = false;
     this._lastOpenCount = 0;
+    this._hasEverOpened = false;
   }
 
   async start() {
@@ -361,7 +419,15 @@ class NostrRelayBus {
       return;
     }
 
-    const state = { ws, subId: 's_' + randomId(10), open: false, reconnectTimer: null, retryMs, openedAt: 0 };
+    const state = {
+      ws,
+      subId: 's_' + randomId(10),
+      open: false,
+      reconnectTimer: null,
+      retryMs,
+      openedAt: 0,
+      cooldownUntil: 0,
+    };
     this.conns.set(url, state);
 
     ws.addEventListener('open', () => {
@@ -372,9 +438,13 @@ class NostrRelayBus {
       state.open = true;
       state.retryMs = 1800;
       state.openedAt = Date.now();
+      state.cooldownUntil = 0;
 
-      // Clock-skew tolerant subscription (90s window)
-      const since = Math.floor(Date.now() / 1000) - CLOCK_SKEW_SEC;
+      // Wide 90s clock-skew window on initial connect; narrow 5s window on reconnects
+      // so reconnecting relays don't replay a burst of stale events onto the main thread.
+      const skewWindow = this._hasEverOpened ? 5 : CLOCK_SKEW_SEC;
+      this._hasEverOpened = true;
+      const since = Math.floor(Date.now() / 1000) - skewWindow;
       const req = JSON.stringify([
         'REQ',
         state.subId,
@@ -386,7 +456,7 @@ class NostrRelayBus {
 
     ws.addEventListener('message', (ev) => {
       if (this.closed) return;
-      void this._handleIncomingEvent(ev.data);
+      void this._handleIncomingEvent(ev.data, state);
     });
 
     const onDrop = () => {
@@ -412,12 +482,33 @@ class NostrRelayBus {
     }
   }
 
-  async _handleIncomingEvent(rawData) {
+  async _handleIncomingEvent(rawData, relayState = null) {
     if (this.closed || !this.schnorr) return;
     if (typeof rawData !== 'string' || rawData.length > MAX_RELAY_PAYLOAD_BYTES) return;
     let frame;
     try { frame = JSON.parse(rawData); } catch { return; }
-    if (!Array.isArray(frame) || frame[0] !== 'EVENT') return;
+    if (!Array.isArray(frame)) return;
+
+    // Detect Nostr relay rate-limiting / rejection so we immediately rotate to healthy relays
+    if (frame[0] === 'OK' && frame[2] === false) {
+      if (relayState) {
+        const reason = String(frame[3] || '').toLowerCase();
+        if (!reason || /rate|slow|limit|blocked|spam|throttle|too many|quota/.test(reason)) {
+          relayState.cooldownUntil = Date.now() + RELAY_RATE_LIMIT_COOLDOWN_MS;
+        }
+      }
+      return;
+    }
+    if (frame[0] === 'NOTICE') {
+      if (relayState) {
+        const notice = String(frame[1] || '').toLowerCase();
+        if (/rate|slow|limit|blocked|spam|throttle|too many|quota/.test(notice)) {
+          relayState.cooldownUntil = Date.now() + RELAY_RATE_LIMIT_COOLDOWN_MS;
+        }
+      }
+      return;
+    }
+    if (frame[0] !== 'EVENT') return;
     const eventObj = frame[2];
     if (
       !eventObj ||
@@ -441,29 +532,8 @@ class NostrRelayBus {
     const nowSec = Math.floor(Date.now() / 1000);
     if (Math.abs(nowSec - eventObj.created_at) > CLOCK_SKEW_SEC * 2) return;
 
-    // Verify Nostr event ID hash and BIP-340 Schnorr signature
-    const serialized = JSON.stringify([
-      0,
-      eventObj.pubkey,
-      eventObj.created_at,
-      eventObj.kind,
-      eventObj.tags,
-      eventObj.content,
-    ]);
-    const expectedIdBytes = sha256Bytes(serialized);
-    if (bytesToHex(expectedIdBytes) !== eventObj.id) return;
-
-    const sigBytes = hexToBytes(eventObj.sig);
-    const pubBytes = hexToBytes(eventObj.pubkey);
-    if (!sigBytes || !pubBytes) return;
-    let sigValid = false;
-    try {
-      sigValid = await this.schnorr.verifyAsync(sigBytes, expectedIdBytes, pubBytes);
-    } catch {
-      return;
-    }
-    if (!sigValid || this.closed) return;
-
+    // Decrypt E2EE payload FIRST via native WebCrypto (sub-0.1ms) to reject unauthorized traffic
+    // before spending main-thread CPU on pure-JS Schnorr verification.
     let outer;
     try { outer = JSON.parse(eventObj.content); } catch { return; }
     const env = await decryptRelayEnvelope(this.e2eeKey, this.roomKey, outer);
@@ -471,15 +541,50 @@ class NostrRelayBus {
     if (!isValidPeerId(env.from) || env.from === this.selfId) return;
     if (env.to && env.to !== this.selfId) return;
 
-    // Bind peerId <-> verified Nostr pubkey (TOFU per session) to prevent sender spoofing
     const boundPub = this.peerPubkeys.get(env.from);
     if (boundPub && boundPub !== eventObj.pubkey) return;
     const boundPeer = this.pubkeyToPeer.get(eventObj.pubkey);
     if (boundPeer && boundPeer !== env.from) return;
-    if (!boundPub) {
-      if (this.peerPubkeys.size >= 64) return;
-      this.peerPubkeys.set(env.from, eventObj.pubkey);
-      this.pubkeyToPeer.set(eventObj.pubkey, env.from);
+
+    // For already TOFU-verified peers under active AES-GCM E2EE, high-frequency 'game'
+    // packets are already authenticated by AES-GCM; still verify full BIP-340 Schnorr
+    // on first contact, on all ctrl/rtc/bye packets, and whenever E2EE is inactive.
+    const skipSchnorr = Boolean(
+      this.e2eeKey &&
+      boundPub === eventObj.pubkey &&
+      boundPeer === env.from &&
+      env.ch === 'game'
+    );
+
+    if (!skipSchnorr) {
+      // Verify Nostr event ID hash and BIP-340 Schnorr signature
+      const serialized = JSON.stringify([
+        0,
+        eventObj.pubkey,
+        eventObj.created_at,
+        eventObj.kind,
+        eventObj.tags,
+        eventObj.content,
+      ]);
+      const expectedIdBytes = sha256Bytes(serialized);
+      if (bytesToHex(expectedIdBytes) !== eventObj.id) return;
+
+      const sigBytes = hexToBytes(eventObj.sig);
+      const pubBytes = hexToBytes(eventObj.pubkey);
+      if (!sigBytes || !pubBytes) return;
+      let sigValid = false;
+      try {
+        sigValid = await this.schnorr.verifyAsync(sigBytes, expectedIdBytes, pubBytes);
+      } catch {
+        return;
+      }
+      if (!sigValid || this.closed) return;
+
+      if (!boundPub) {
+        if (this.peerPubkeys.size >= 64) return;
+        this.peerPubkeys.set(env.from, eventObj.pubkey);
+        this.pubkeyToPeer.set(eventObj.pubkey, env.from);
+      }
     }
 
     this.onEnvelope(env);
@@ -503,14 +608,20 @@ class NostrRelayBus {
 
   async publish(envelope, { maxRelays = 0 } = {}) {
     if (this.closed || !this.schnorr || !this.secretKey) return;
+    const now = Date.now();
     const openConns = [];
     for (const c of this.conns.values()) {
       if (c.open && c.ws.readyState === 1) openConns.push(c);
     }
     if (openConns.length === 0) return;
 
-    // Sort by earliest-opened (typically lowest-latency relay like yabu.me/v2 first)
-    openConns.sort((a, b) => a.openedAt - b.openedAt);
+    // Prefer non-rate-limited relays first, then earliest-opened (lowest-latency) relay
+    openConns.sort((a, b) => {
+      const aCool = now < (a.cooldownUntil || 0) ? 1 : 0;
+      const bCool = now < (b.cooldownUntil || 0) ? 1 : 0;
+      if (aCool !== bCool) return aCool - bCool;
+      return a.openedAt - b.openedAt;
+    });
     const targets = maxRelays > 0 ? openConns.slice(0, maxRelays) : openConns;
 
     let content;
@@ -888,6 +999,12 @@ export class P2PTransport {
     this._lastRelayButtons = '';
     this._pendingRelayInput = null;
     this._relayInputTimer = null;
+    this._lastDirectButtons = '';
+    this._lastInputSeqByPeer = new Map();
+    this._rtcResetSentAt = new Map();
+    this._remotePhase = 'lobby';
+    this._lastPresenceAt = 0;
+    this._relayStatePublishing = false;
 
     this.pendingJoins = new Map(); // peerId -> name
     this.joinedGuests = new Set();
@@ -919,6 +1036,11 @@ export class P2PTransport {
     return this.isHost || Boolean(this.hostPeerId);
   }
 
+  _isInMatch() {
+    const phase = this.isHost ? this.engine?.phase : this._remotePhase;
+    return phase === 'countdown' || phase === 'playing';
+  }
+
   _countDirectPeers() {
     let n = 0;
     for (const peerId of this.peers.keys()) {
@@ -929,16 +1051,21 @@ export class P2PTransport {
 
   _hasOpenDataChannel(peerId) {
     const link = this.rtcLinks.get(peerId);
-    return Boolean(link && link.dcCtrl && link.dcCtrl.readyState === 'open');
+    return Boolean(link && !link.degraded && link.dcCtrl && link.dcCtrl.readyState === 'open');
   }
 
-  _sendOnDataChannel(peerId, json, { unreliable = false } = {}) {
+  _sendOnDataChannel(peerId, json, { unreliable = false, forceCtrl = false } = {}) {
     const link = this.rtcLinks.get(peerId);
-    if (!link) return false;
-    const ch = unreliable && link.dcRt && link.dcRt.readyState === 'open'
+    if (!link || link.degraded) return false;
+    const ch = !forceCtrl && unreliable && link.dcRt && link.dcRt.readyState === 'open'
       ? link.dcRt
       : link.dcCtrl;
     if (!ch || ch.readyState !== 'open') return false;
+    // Backpressure: drop stale unreliable frames when SCTP send buffer is backed up
+    // instead of building multi-hundred-ms bufferbloat or spilling onto relay.
+    if (unreliable && typeof ch.bufferedAmount === 'number' && ch.bufferedAmount > MAX_RT_BUFFERED_BYTES) {
+      return true;
+    }
     try {
       ch.send(json);
       return true;
@@ -1177,14 +1304,17 @@ export class P2PTransport {
     this._sendEnvelope('game', msg, targetPeerId, opts);
   }
 
-  _announcePresence(targetPeerId = null) {
+  _announcePresence(targetPeerId = null, { maxRelays = 0 } = {}) {
     if (this.closed || this.soloOffline || !this.bus) return;
-    this.bus.publish({
-      ch: 'ctrl',
-      from: this.selfId,
-      ...(targetPeerId ? { to: targetPeerId } : {}),
-      p: { kind: 'hello', meta: this._getSelfMeta(), isAck: Boolean(targetPeerId) },
-    });
+    this.bus.publish(
+      {
+        ch: 'ctrl',
+        from: this.selfId,
+        ...(targetPeerId ? { to: targetPeerId } : {}),
+        p: { kind: 'hello', meta: this._getSelfMeta(), isAck: Boolean(targetPeerId) },
+      },
+      { maxRelays }
+    );
   }
 
   _handleRelayEnvelope(env) {
@@ -1294,6 +1424,10 @@ export class P2PTransport {
       offerSent: !isInitiator,
       startedAt: now,
       lastAttemptAt: now,
+      lastDcMsgAt: now,
+      degraded: false,
+      disconnectTimer: null,
+      closeTimer: null,
     };
     this.rtcLinks.set(peerId, link);
 
@@ -1305,6 +1439,9 @@ export class P2PTransport {
       }
       dc.addEventListener('open', () => {
         if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+        link.lastDcMsgAt = Date.now();
+        link.degraded = false;
+        this._clearLinkTimers(link);
         this.rtcAttempts.delete(peerId);
         this._emitStatus();
       });
@@ -1313,8 +1450,15 @@ export class P2PTransport {
         let pkt;
         try { pkt = JSON.parse(ev.data); } catch { return; }
         if (!pkt || typeof pkt !== 'object') return;
+        const msgNow = Date.now();
+        link.lastDcMsgAt = msgNow;
+        if (link.degraded) {
+          link.degraded = false;
+          this._clearLinkTimers(link);
+          this._emitStatus();
+        }
         const peerMeta = this.peers.get(peerId);
-        if (peerMeta) peerMeta.lastSeen = Date.now();
+        if (peerMeta) peerMeta.lastSeen = msgNow;
         if (pkt.ch === 'ctrl') this._handleCtrl(pkt.p, peerId);
         else if (pkt.ch === 'game') this._handleGameMsg(pkt.p, peerId);
       });
@@ -1348,14 +1492,38 @@ export class P2PTransport {
 
     const onStateChange = () => {
       if (this.rtcLinks.get(peerId) !== link) return;
-      const failed =
-        pc.connectionState === 'failed' ||
-        pc.connectionState === 'closed' ||
-        pc.iceConnectionState === 'failed' ||
-        pc.iceConnectionState === 'closed';
+      const cs = pc.connectionState;
+      const ics = pc.iceConnectionState;
+      const failed = cs === 'failed' || cs === 'closed' || ics === 'failed' || ics === 'closed';
       if (failed) {
-        this._closeRtcLink(peerId);
-        this._emitStatus();
+        this._resetStalledRtcLink(peerId);
+        return;
+      }
+      const disconnected = cs === 'disconnected' || ics === 'disconnected';
+      const connected = cs === 'connected' || ics === 'connected' || ics === 'completed';
+      if (disconnected) {
+        if (!link.disconnectTimer && !link.degraded) {
+          link.disconnectTimer = setTimeout(() => {
+            link.disconnectTimer = null;
+            if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+            link.degraded = true;
+            this._emitStatus();
+          }, RTC_DISCONNECT_DEGRADE_MS);
+        }
+        if (!link.closeTimer) {
+          link.closeTimer = setTimeout(() => {
+            link.closeTimer = null;
+            if (this.closed || this.rtcLinks.get(peerId) !== link) return;
+            this._resetStalledRtcLink(peerId);
+          }, RTC_DISCONNECT_CLOSE_MS);
+        }
+      } else if (connected) {
+        this._clearLinkTimers(link);
+        if (link.degraded) {
+          link.degraded = false;
+          link.lastDcMsgAt = Date.now();
+          this._emitStatus();
+        }
       }
     };
     pc.addEventListener('connectionstatechange', onStateChange);
@@ -1477,13 +1645,43 @@ export class P2PTransport {
     }
   }
 
+  _clearLinkTimers(link) {
+    if (!link) return;
+    if (link.disconnectTimer) {
+      clearTimeout(link.disconnectTimer);
+      link.disconnectTimer = null;
+    }
+    if (link.closeTimer) {
+      clearTimeout(link.closeTimer);
+      link.closeTimer = null;
+    }
+  }
+
   _closeRtcLink(peerId) {
     const link = this.rtcLinks.get(peerId);
     if (!link) return;
+    this._clearLinkTimers(link);
     this.rtcLinks.delete(peerId);
     try { link.dcCtrl?.close(); } catch {}
     try { link.dcRt?.close(); } catch {}
     try { link.pc?.close(); } catch {}
+  }
+
+  _resetStalledRtcLink(peerId) {
+    this._closeRtcLink(peerId);
+    this._emitStatus();
+    if (this.closed || !this.peers.has(peerId)) return;
+    if (String(this.selfId) < String(peerId)) {
+      this._ensureRtcConnection(peerId);
+    } else {
+      // Non-initiator asks the initiator over relay to start a fresh WebRTC handshake
+      const now = Date.now();
+      const lastSent = this._rtcResetSentAt.get(peerId) || 0;
+      if (now - lastSent >= 5000) {
+        this._rtcResetSentAt.set(peerId, now);
+        this._sendEnvelope('ctrl', { kind: 'rtcReset' }, peerId, { preferRelay: true, maxRelays: 2 });
+      }
+    }
   }
 
   // ================= PRESENCE, SYNC & HOST ELECTION =================
@@ -1491,8 +1689,25 @@ export class P2PTransport {
     clearInterval(this.presenceTimer);
     if (this.soloOffline) return;
 
+    this._lastPresenceAt = Date.now();
     this.presenceTimer = setInterval(() => {
       if (this.closed) return;
+      const now = Date.now();
+      const inMatch = this._isInMatch();
+
+      // Skip periodic Nostr presence bursts (which run main-thread Schnorr sign/verify)
+      // while direct WebRTC is active during a match; immediately resumes if DC drops.
+      if (!this.isHost && this.hostPeerId && this._hasOpenDataChannel(this.hostPeerId)) {
+        if (inMatch) return;
+        if (now - this._lastPresenceAt < 10000) return;
+      } else if (this.isHost && inMatch && this.peers.size > 0 && this._countDirectPeers() >= this.peers.size) {
+        if (now - this._lastPresenceAt < PRESENCE_MATCH_INTERVAL_MS) return;
+        this._lastPresenceAt = now;
+        this._announcePresence(null, { maxRelays: 2 });
+        return;
+      }
+
+      this._lastPresenceAt = now;
       this._announcePresence();
     }, this._timing.presenceIntervalMs);
   }
@@ -1537,6 +1752,40 @@ export class P2PTransport {
       for (const [peerId, meta] of Array.from(this.peers.entries())) {
         if (!this._hasOpenDataChannel(peerId) && now - (meta.lastSeen || 0) > this._timing.peerStaleMs) {
           this._handlePeerLeft(peerId);
+        }
+      }
+
+      // 0b. Keep direct WebRTC NAT pinholes warm & detect silently stalled DataChannels
+      const inMatch = this._isInMatch();
+      for (const [peerId, link] of Array.from(this.rtcLinks.entries())) {
+        if (!link.dcCtrl || link.dcCtrl.readyState !== 'open') continue;
+        const silenceMs = now - (link.lastDcMsgAt || link.startedAt);
+        const degradeThreshold = (!this.isHost && peerId === this.hostPeerId && inMatch)
+          ? RTC_MATCH_SILENCE_DEGRADE_MS
+          : RTC_IDLE_SILENCE_DEGRADE_MS;
+
+        if (!link.degraded && silenceMs > 3000 && silenceMs <= degradeThreshold) {
+          // Proactive keepalive on idle DC to prevent NAT mapping timeouts
+          this._sendOnDataChannel(
+            peerId,
+            JSON.stringify({ ch: 'ctrl', p: { kind: 'ping', t: 0, internal: true } }),
+            { forceCtrl: true }
+          );
+        }
+
+        if (!link.degraded && silenceMs > degradeThreshold) {
+          link.degraded = true;
+          this._emitStatus();
+          if (!this.isHost && peerId === this.hostPeerId) {
+            this._sendEnvelope(
+              'ctrl',
+              { kind: 'ping', t: 0, internal: true },
+              peerId,
+              { preferRelay: true, maxRelays: 1 }
+            );
+          }
+        } else if (link.degraded && silenceMs > degradeThreshold + RTC_DISCONNECT_CLOSE_MS) {
+          this._resetStalledRtcLink(peerId);
         }
       }
 
@@ -1597,6 +1846,8 @@ export class P2PTransport {
     this.spectatorPeers.delete(peerId);
     this.earlyIceByPeer.delete(peerId);
     this.rtcAttempts.delete(peerId);
+    this._lastInputSeqByPeer.delete(peerId);
+    this._rtcResetSentAt.delete(peerId);
     this._closeRtcLink(peerId);
 
     if (this.isHost && this.engine) {
@@ -1732,12 +1983,25 @@ export class P2PTransport {
         break;
       }
 
+      case 'rtcReset': {
+        if (String(this.selfId) < String(peerId)) {
+          this._closeRtcLink(peerId);
+          this.rtcAttempts.delete(peerId);
+          this._ensureRtcConnection(peerId);
+        }
+        break;
+      }
+
       case 'ping': {
-        this._sendCtrl({ kind: 'pong', t: msg.t }, peerId);
+        this._sendCtrl(
+          msg.internal ? { kind: 'pong', t: msg.t, internal: true } : { kind: 'pong', t: msg.t },
+          peerId
+        );
         break;
       }
 
       case 'pong': {
+        if (msg.internal) break;
         this.onMessage({ type: 'pong', t: msg.t });
         break;
       }
@@ -1877,6 +2141,7 @@ export class P2PTransport {
     this.engine = null;
     this.joinedGuests.clear();
     this.spectatorPeers.clear();
+    this._lastInputSeqByPeer.clear();
   }
 
   _acceptGuestPeer(peerId, name) {
@@ -1903,6 +2168,7 @@ export class P2PTransport {
     }
 
     this.joinedGuests.add(peerId);
+    this._lastInputSeqByPeer.delete(peerId);
     this._sendGame(
       {
         type: 'welcome',
@@ -1953,7 +2219,8 @@ export class P2PTransport {
         if (stepped) {
           const hasEvents = this.engine.events.length > 0;
           const phaseChanged = this.engine.phase !== this.lastPhase;
-          const sendRtc = this.rtcBroadcastCounter >= 2 || hasEvents || phaseChanged;
+          const rtcTickDue = this.rtcBroadcastCounter >= 2;
+          const sendRtc = rtcTickDue || hasEvents || phaseChanged;
           const sendRelay = this.relayBroadcastCounter >= RELAY_STATE_TICK_DIVISOR || hasEvents || phaseChanged;
 
           if (sendRtc || sendRelay) {
@@ -1962,14 +2229,41 @@ export class P2PTransport {
 
             if (!this.soloOffline && this.peers.size > 0) {
               if (sendRtc) {
-                this.rtcBroadcastCounter = 0;
-                const directJson = JSON.stringify({ ch: 'game', p: snap });
-                // Snapshots with combat events or phase transitions go on reliable nk-ctrl;
-                // regular movement snapshots go on UDP-like zero-latency nk-rt!
-                const unreliable = !hasEvents && !phaseChanged;
-                for (const peerId of this.peers.keys()) {
-                  if (this._hasOpenDataChannel(peerId)) {
-                    this._sendOnDataChannel(peerId, directJson, { unreliable });
+                if (rtcTickDue || phaseChanged) {
+                  this.rtcBroadcastCounter = 0;
+                }
+                if (phaseChanged) {
+                  // Phase transitions (countdown -> playing -> result) go reliably with full metadata
+                  const fullJson = JSON.stringify({ ch: 'game', p: snap });
+                  for (const peerId of this.peers.keys()) {
+                    if (this._hasOpenDataChannel(peerId)) {
+                      this._sendOnDataChannel(peerId, fullJson, { unreliable: false });
+                    }
+                  }
+                } else {
+                  // Keep combat events strictly on reliable nk-ctrl (tiny payload) and
+                  // movement snapshots strictly on zero-HoL-blocking nk-rt (compact payload)!
+                  if (hasEvents) {
+                    const eventsJson = JSON.stringify({
+                      ch: 'game',
+                      p: { type: 'events', t: snap.t, events: snap.events },
+                    });
+                    for (const peerId of this.peers.keys()) {
+                      if (this._hasOpenDataChannel(peerId)) {
+                        this._sendOnDataChannel(peerId, eventsJson, { unreliable: false });
+                      }
+                    }
+                  }
+                  if (rtcTickDue) {
+                    const rtJson = JSON.stringify({
+                      ch: 'game',
+                      p: compactSnapshot(snap, { includeEvents: false }),
+                    });
+                    for (const peerId of this.peers.keys()) {
+                      if (this._hasOpenDataChannel(peerId)) {
+                        this._sendOnDataChannel(peerId, rtJson, { unreliable: true });
+                      }
+                    }
                   }
                 }
               }
@@ -1982,12 +2276,21 @@ export class P2PTransport {
                     break;
                   }
                 }
-                if (anyRelayedPeer) {
-                  // Use 1 fastest open relay for routine snapshots (2 for events/phase changes) to prevent relay throttling
-                  this.bus?.publish(
-                    { ch: 'game', from: this.selfId, p: snap },
+                if (anyRelayedPeer && (phaseChanged || hasEvents || !this._relayStatePublishing)) {
+                  const relayPayload = phaseChanged
+                    ? snap
+                    : compactSnapshot(snap, { includeEvents: hasEvents });
+                  // Use 1 fastest healthy relay for routine snapshots (2 for events/phase changes)
+                  const p = this.bus?.publish(
+                    { ch: 'game', from: this.selfId, p: relayPayload },
                     { maxRelays: hasEvents || phaseChanged ? 2 : 1 }
                   );
+                  if (p && typeof p.finally === 'function') {
+                    this._relayStatePublishing = true;
+                    p.finally(() => {
+                      this._relayStatePublishing = false;
+                    });
+                  }
                 }
               }
             }
@@ -2032,13 +2335,18 @@ export class P2PTransport {
         this.welcomedByHost = true;
         this._joinRetryCount = 0;
       }
-      if (msg.type === 'lobby' && typeof msg._seq === 'number') {
-        if (msg._seq < this._lastHostLobbySeq) return;
-        this._lastHostLobbySeq = msg._seq;
-        const clean = { ...msg };
-        delete clean._seq;
-        this.onMessage(clean);
-        return;
+      if (msg.type === 'lobby') {
+        this._remotePhase = msg.phase || 'lobby';
+        if (typeof msg._seq === 'number') {
+          if (msg._seq < this._lastHostLobbySeq) return;
+          this._lastHostLobbySeq = msg._seq;
+          const clean = { ...msg };
+          delete clean._seq;
+          this.onMessage(clean);
+          return;
+        }
+      } else if (msg.type === 'state' && typeof msg.phase === 'string') {
+        this._remotePhase = msg.phase;
       }
       this.onMessage(msg);
     }
@@ -2048,6 +2356,11 @@ export class P2PTransport {
     if (!this.engine) return;
     switch (msg.type) {
       case 'input':
+        if (typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
+          const prevSeq = this._lastInputSeqByPeer.get(pid) ?? -1;
+          if (msg.seq <= prevSeq) return;
+          this._lastInputSeqByPeer.set(pid, msg.seq);
+        }
         this.engine.setInput(pid, msg);
         break;
       case 'setName':
@@ -2127,14 +2440,22 @@ export class P2PTransport {
       this._processHostCommand(this.selfId, msg);
     } else if (this.hostPeerId) {
       if (msg.type === 'input') {
-        // Direct WebRTC: send immediately on UDP-like unreliable channel (zero HoL blocking!)
+        const btnSig = `${msg.atk ? 1 : 0}${msg.dash ? 1 : 0}${msg.guard ? 1 : 0}`;
+        // Direct WebRTC: send immediately on UDP-like unreliable channel (zero HoL blocking!).
+        // On button press/release edges, ALSO mirror on reliable nk-ctrl with the same seq so
+        // a dropped UDP packet never loses an attack release, dash, or parry!
         if (this._hasOpenDataChannel(this.hostPeerId)) {
-          this._sendGame(msg, this.hostPeerId, { unreliable: true });
+          const directJson = JSON.stringify({ ch: 'game', p: msg });
+          this._sendOnDataChannel(this.hostPeerId, directJson, { unreliable: true });
+          const directBtnChanged = btnSig !== this._lastDirectButtons;
+          this._lastDirectButtons = btnSig;
+          if (directBtnChanged) {
+            this._sendOnDataChannel(this.hostPeerId, directJson, { forceCtrl: true });
+          }
           return;
         }
         // Relay fallback: send button press/release IMMEDIATELY, throttle stick movement to ~15Hz
         // so smartphones don't burn CPU doing 60 Schnorr signatures/sec or hit relay rate-limits!
-        const btnSig = `${msg.atk ? 1 : 0}${msg.dash ? 1 : 0}${msg.guard ? 1 : 0}`;
         const now = performance.now();
         const buttonChanged = btnSig !== this._lastRelayButtons;
         const stoppedMoving = msg.mx === 0 && msg.my === 0;
@@ -2201,6 +2522,12 @@ export class P2PTransport {
     this._pendingRelayInput = null;
     this._lastRelayButtons = '';
     this._lastRelayInputAt = 0;
+    this._lastDirectButtons = '';
+    this._lastInputSeqByPeer.clear();
+    this._rtcResetSentAt.clear();
+    this._remotePhase = 'lobby';
+    this._lastPresenceAt = 0;
+    this._relayStatePublishing = false;
 
     this.welcomedByHost = false;
     this._joinRetryCount = 0;
